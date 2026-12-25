@@ -13,11 +13,14 @@ import (
 	"github.com/peterldowns/pgtestdb/migrators/common"
 )
 
+var _ pgtestdb.Migrator = (*DbmateMigrator)(nil)
+
 // Option provides a way to configure the DbmateMigrator struct and its behavior.
 //
 // dbmate documentation: https://github.com/amacneil/dbmate#command-line-options
 //
 // See:
+//   - [WithAutoDumpSchema]
 //   - [WithDir]
 //   - [WithTableName]
 //   - [WithFS]
@@ -72,6 +75,7 @@ func WithFS(x fs.FS) Option {
 // uses dbmate to perform migrations.
 //
 // You can configure the behavior of dbmate by passing Options:
+//   - [WithAutoDumpSchema] controls whether dbmate dumps db/schema.sql after migrating.
 //   - [WithDir] is the same as --migrations-dir
 //   - [WithTableName] is the same as --migrations-table
 //   - [WithFS] allows you to use an embedded filesystem.

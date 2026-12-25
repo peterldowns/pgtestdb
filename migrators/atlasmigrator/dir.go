@@ -3,10 +3,15 @@ package atlasmigrator
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"os"
+	"path/filepath"
 
 	"github.com/peterldowns/pgtestdb"
 	"github.com/peterldowns/pgtestdb/migrators/common"
 )
+
+var _ pgtestdb.Migrator = (*DirMigrator)(nil)
 
 // NewDirMigrator returns a [DirMigrator], which is a pgtestdb.Migrator that
 // uses the `atlas` CLI tool to perform migrations.
@@ -32,8 +37,18 @@ type DirMigrator struct {
 	MigrationsDirPath string
 }
 
+// Hash returns the md5 hash of all SQL files in MigrationsDirPath, along with
+// atlas.sum if present.
 func (m *DirMigrator) Hash() (string, error) {
-	return common.HashDir(m.MigrationsDirPath)
+	hash := common.NewRecursiveHash()
+	if err := hash.AddDirs(nil, "*.sql", m.MigrationsDirPath); err != nil {
+		return "", err
+	}
+	atlasSumPath := filepath.Join(m.MigrationsDirPath, "atlas.sum")
+	if err := hash.AddFiles(nil, atlasSumPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	return hash.String(), nil
 }
 
 // Migrate shells out to the `atlas` CLI program to migrate the template
