@@ -1,7 +1,7 @@
 # https://golangci-lint.run/usage/configuration/
 linters-settings:
   goimports:
-    local-prefixes: github.com/rubenv/sql-migrate
+    local-prefixes: github.com/peterldowns/pgtestdb
   govet:
     enable-all: true
     disable:

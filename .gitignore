@@ -1,13 +1,7 @@
-# Python compiled objects
-*.pyc
+# macOS
 .DS_Store
-__pycache__
-# Python environments
-venv/
 
-# macos
-.DS_Store
-# created by delve / go debugger
+# Delve / Go debugger
 __debug_bin
 
 # Build outputs
@@ -19,18 +13,11 @@ tmp/
 # .pid files are sometimes created while debugging go-daemon
 *.pid
 
-# macos garbage
-.DS_Store
-**/.DS_Store
-
-# configfile
-.localias.yaml
-
-# artifacts
+# Artifacts
 dist/
 build/
 lib/
 *.a
 
-# stupid golang bullshit
+# Go workspace checksum
 go.work.sum
