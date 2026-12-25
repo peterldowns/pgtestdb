@@ -51,13 +51,13 @@ The `SchemaMigrator` runs migrations by calling `atlas schema apply`:
 
 ```shell
 atlas schema apply \
-    --auto-approve
+    --auto-approve \
     --url "$DB" \
     --to "file://$schemaFilePath"
 ```
 
 where `schemaFilePath` is the path to a `.hcl` schema file as described [in the
-Atlas documented for "Declarative
+Atlas documentation for "Declarative
 Workflows"](https://atlasgo.io/declarative/apply).
 
 You can use it like this:

@@ -7,8 +7,8 @@ go get github.com/peterldowns/pgtestdb/migrators/dbmatemigrator@latest
 dbmatemigrator provides a migrator that can be used out of the box with projects
 that use [amacneil/dbmate](https://github.com/amacneil/dbmate) for migrations.
 
-You can configure the migrations directory, the table name, and the filesystem
-being used. Here's an example:
+You can configure the migrations directory, the table name, automatic schema
+dumping, and the filesystem being used. Here's an example:
 
 ```go
 //go:embed migrations/*.sql more/*.sql
@@ -23,6 +23,8 @@ func TestDbmateMigratorWithFSAndOptions(t *testing.T) {
     // Use "dbmate_migrations_example" as the name of the table in which to
     // store records about which migrations are applied.
     dbmatemigrator.WithTableName("dbmate_migrations_example"),
+    // Specify whether dbmate should automatically dump the schema (default: true).
+    dbmatemigrator.WithAutoDumpSchema(false),
   )
   db := pgtestdb.New(t, pgtestdb.Config{
     DriverName: "pgx",

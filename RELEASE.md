@@ -10,7 +10,7 @@ Releases follow a two-step workflow:
    ```sh
    mise run //:release-prepare <version>
    ```
-   (For example, `mise run //:release-prepare v0.1.2`.) This updates `VERSION`, the version badge in `README.md`, the `github.com/peterldowns/pgtestdb` requirement in each `migrators/*/go.mod`, and inserts a `CHANGELOG.md` stub with a `TODO` placeholder.
+   (For example, `mise run //:release-prepare v0.1.2`.) This updates `VERSION`, the version badge in `README.md`, the `github.com/peterldowns/pgtestdb` requirement in each `migrators/*/go.mod`, and inserts a `CHANGELOG.md` stub with a `TODO` placeholder. It also runs `tidy` and `check`, and requires a clean git working tree unless `--allow-dirty` is passed.
 
 2. **Update `CHANGELOG.md`:**
    Replace the generated `TODO` stub with breaking changes, new features, bug fixes, and notable dependency updates for the new version. A guard in `mise run //:release-publish` blocks releasing if the `TODO` remains.
@@ -50,13 +50,13 @@ This avoids false positives from cached template databases left over from earlie
 ## Adding a New Migrator
 
 1. Create a new directory under `migrators/<name>/` with:
-   - `go.mod` (referencing `github.com/peterldowns/pgtestdb` at the current `VERSION` plus `replace github.com/peterldowns/pgtestdb => ../../`)
+   - `go.mod` (referencing `github.com/peterldowns/pgtestdb` at the current `VERSION`, matching the root `go.mod` `go` directive, plus `replace github.com/peterldowns/pgtestdb => ../../`)
    - Implementation of `pgtestdb.Migrator` and unit/integration tests
    - `README.md` with usage instructions
 2. Add `./migrators/<name>` to `go.work`.
 3. Add the new migrator to the list of supported migration frameworks in `README.md`.
 4. No manual `.mise/config.toml` edits are needed: migrators are auto-discovered from `migrators/*/go.mod`.
-5. Run `mise run //:release-check`, `mise run //:test-all`, and `mise run //:lint-all` to verify everything passes.
+5. Run `mise run //:release-check`, `mise run //:test-all`, `mise run //:lint-all`, and `./scripts/release_test.sh` (or `mise run //:release-test`) to verify everything passes.
 
 ## Recovery & Troubleshooting
 

@@ -13,8 +13,8 @@ import (
 //
 // Examples:
 //
-//	Execute(ctx, nil, "echo", "hello", "world"
-//	Execute(ctx, nil, "bash", "-c", "echo 'hello world'"
+//	Execute(ctx, nil, "echo", "hello", "world")
+//	Execute(ctx, nil, "bash", "-c", "echo 'hello world'")
 func Execute(ctx context.Context, stdin io.Reader, program string, args ...string) (string, error) {
 	var stdout, stderr bytes.Buffer
 	cmd := exec.CommandContext(ctx, program, args...)

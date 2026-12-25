@@ -18,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Bugfix: GooseMigrator.Migrate() "dialect must be empty when using a custom store implementation"
 
-This bug was first detected immediatley after pushing v0.1.0; CI passed locally
+This bug was first detected immediately after pushing v0.1.0; CI passed locally
 but [failed on main](https://github.com/peterldowns/pgtestdb/actions/runs/11353832019/job/31579725492) with this error:
 
 ```
@@ -203,5 +203,5 @@ problems please report them and I'll do my best to fix them.
   due to `unusedparams`, which we already lint for in our code with `golangci-lint`, so I updated
   the shared VSCode settings to turn off this gopls analysis.
 
- - Running `just tidy` updates all the `go.mod` files for the main library and
+- Running `just tidy` updates all the `go.mod` files for the main library and
    the migrators, but these should all be backwards-compatible changes. 
