@@ -66,6 +66,8 @@ jobs:
           # https://github.com/golangci/golangci-lint-action/issues/552#issuecomment-1413509544
           args: --timeout 10m
           skip-cache: true
+      - name: release check
+        run: ./scripts/release.sh check
       - name: go mod tidy
         run: go mod tidy
       - name: check for any changes

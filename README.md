@@ -698,4 +698,6 @@ Testing and linting scripts are defined with
 to run those commands manually. There are also Github Actions that will lint and
 test your PRs.
 
+
+Maintainers cutting a release should follow the process in [RELEASE.md](./RELEASE.md).
 Contributions are more than welcome!
