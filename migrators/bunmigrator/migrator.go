@@ -220,7 +220,7 @@ func hashReflectValue(
 		for i := 0; i < v.Len(); i++ {
 			hashReflectValue(hash, fmt.Sprintf("%s[%d]", prefix, i), v.Index(i), skipPaths, visited)
 		}
-	case reflect.Ptr:
+	case reflect.Pointer:
 		if v.IsNil() {
 			hash.AddField(prefix, "<nil>")
 			return
