@@ -687,17 +687,11 @@ I'd be very interested to see if I can make it work for you, too.
 
 ## How can I contribute?
 pgtestdb is a standard golang project, you'll need a working golang environment.
-If you're of the nix persuasion, this repo comes with a flakes-compatible
-development shell that you can enter with `nix develop` (flakes) or `nix-shell`
-(standard).
 
-If you use VSCode, the repo comes with suggested extensions and settings.
-
-Testing and linting scripts are defined with
-[Just](https://github.com/casey/just), see the [Justfile](./Justfile) to see how
-to run those commands manually. There are also Github Actions that will lint and
-test your PRs.
-
+Testing and linting tasks are defined with [Mise](https://mise.jdx.dev/) in
+[.mise/config.toml](./.mise/config.toml); run `mise tasks` to list them or
+`mise run <task>` to invoke one. There are also Github Actions that will lint
+and test your PRs.
 
 Maintainers cutting a release should follow the process in [RELEASE.md](./RELEASE.md).
 Contributions are more than welcome!

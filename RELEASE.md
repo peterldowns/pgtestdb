@@ -8,12 +8,12 @@ Releases follow a two-step workflow:
 
 1. **Prepare the release on a branch:**
    ```sh
-   just release-prepare <version>
+   mise run //:release-prepare <version>
    ```
-   (For example, `just release-prepare v0.1.2`.) This updates `VERSION`, the version badge in `README.md`, the `github.com/peterldowns/pgtestdb` requirement in each `migrators/*/go.mod`, and inserts a `CHANGELOG.md` stub with a `TODO` placeholder.
+   (For example, `mise run //:release-prepare v0.1.2`.) This updates `VERSION`, the version badge in `README.md`, the `github.com/peterldowns/pgtestdb` requirement in each `migrators/*/go.mod`, and inserts a `CHANGELOG.md` stub with a `TODO` placeholder.
 
 2. **Update `CHANGELOG.md`:**
-   Replace the generated `TODO` stub with breaking changes, new features, bug fixes, and notable dependency updates for the new version. A guard in `just release-publish` blocks releasing if the `TODO` remains.
+   Replace the generated `TODO` stub with breaking changes, new features, bug fixes, and notable dependency updates for the new version. A guard in `mise run //:release-publish` blocks releasing if the `TODO` remains.
 
 3. **Open a PR and wait for CI:**
    Commit the changes, open a pull request, and wait for all CI checks (tests and linting) to pass.
@@ -23,8 +23,8 @@ Releases follow a two-step workflow:
 5. **Publish the release from `main`:**
    ```sh
    git checkout main && git pull --ff-only
-   just release-publish --dry-run
-   just release-publish
+   mise run //:release-publish -- --dry-run
+   mise run //:release-publish
    ```
    This tags the root module (`<version>`) and every migrator submodule (`migrators/<name>/<version>`), pushes the tags, and warms `proxy.golang.org` for all modules.
 
@@ -42,7 +42,7 @@ Because the root tag and all migrator tags point to the exact same commit, the v
 To verify tests against a clean, empty Postgres instance before releasing:
 
 ```sh
-just test-fresh
+mise run //:test-fresh
 ```
 
 This avoids false positives from cached template databases left over from earlier test runs.
@@ -55,14 +55,14 @@ This avoids false positives from cached template databases left over from earlie
    - `README.md` with usage instructions
 2. Add `./migrators/<name>` to `go.work`.
 3. Add the new migrator to the list of supported migration frameworks in `README.md`.
-4. No manual `Justfile` edits are needed: migrators are auto-discovered from `migrators/*/go.mod`.
-5. Run `just release-check`, `just test-all`, and `just lint-all` to verify everything passes.
+4. No manual `.mise/config.toml` edits are needed: migrators are auto-discovered from `migrators/*/go.mod`.
+5. Run `mise run //:release-check`, `mise run //:test-all`, and `mise run //:lint-all` to verify everything passes.
 
 ## Recovery & Troubleshooting
 
 - **Never delete or force-push a tag after `sum.golang.org` has indexed it.**
   The Go checksum database (`sum.golang.org`) is append-only and immutable. Once a tag is fetched through `proxy.golang.org`, retagging it with different contents will cause checksum mismatch errors for every downstream user. If a released version has a problem, fix it on `main` and cut a new patch version (e.g., `v0.1.3`).
 - **Tag pushed before `main` was updated or wrong commit tagged (not yet indexed):**
-  If a tag has not been requested from `proxy.golang.org` or recorded in `sum.golang.org`, you can delete it locally and remotely (`git tag -d <tag> && git push origin :refs/tags/<tag>`), fix the issue, and re-run `just release-publish`.
+  If a tag has not been requested from `proxy.golang.org` or recorded in `sum.golang.org`, you can delete it locally and remotely (`git tag -d <tag> && git push origin :refs/tags/<tag>`), fix the issue, and re-run `mise run //:release-publish`.
 - **`proxy.golang.org` returns 404 or stale data:**
-  GitHub tags can take a moment to propagate. Wait briefly and re-run `just release-goproxy` (which warms `proxy.golang.org` via `curl`, querying the root module first and then each migrator module).
+  GitHub tags can take a moment to propagate. Wait briefly and re-run `mise run //:release-goproxy` (which warms `proxy.golang.org` via `curl`, querying the root module first and then each migrator module).
