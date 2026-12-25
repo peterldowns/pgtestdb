@@ -1,8 +1,9 @@
 package once_test
 
 import (
-	"fmt"
+	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/peterldowns/testy/assert"
@@ -11,45 +12,16 @@ import (
 	"github.com/peterldowns/pgtestdb/internal/once"
 )
 
-func TestVar(t *testing.T) {
-	t.Parallel()
-	x := newMutexCounter()
-	onceInt := once.NewVar[int]()
-	assert.NoFailures(t, func() {
-		val, err := onceInt.Get()
-		check.Equal(t, nil, val)
-		check.Equal(t, nil, err)
-		check.Equal(t, 0, x.Read())
-	})
-
-	var wg sync.WaitGroup
-	for i := 0; i < 10; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			val, err := onceInt.Set(func() (*int, error) {
-				x.Add(1)
-				return nil, fmt.Errorf("problem initializing")
-			})
-			check.Equal(t, nil, val)
-			check.Error(t, err)
-			check.Equal(t, 1, x.Read())
-		}()
-	}
-	wg.Wait()
-	check.Equal(t, 1, x.Read())
-}
-
 func TestMap(t *testing.T) {
 	t.Parallel()
-	x := newMutexCounter()
+	var calls atomic.Int32
 	onceMap := once.NewMap[string, string]()
 	key := "hello"
 	assert.NoFailures(t, func() {
 		val, err := onceMap.Get(key)
 		check.Equal(t, nil, val)
 		check.Equal(t, nil, err)
-		check.Equal(t, 0, x.Read())
+		check.Equal(t, int32(0), calls.Load())
 	})
 
 	var wg sync.WaitGroup
@@ -58,7 +30,7 @@ func TestMap(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			val, err := onceMap.Set(key, func() (*string, error) {
-				x.Add(1)
+				calls.Add(1)
 				val := "world"
 				return &val, nil
 			})
@@ -66,32 +38,107 @@ func TestMap(t *testing.T) {
 			if check.NotEqual(t, nil, val) {
 				check.Equal(t, "world", *val)
 			}
-			check.Equal(t, 1, x.Read())
+			check.Equal(t, int32(1), calls.Load())
 		}()
 	}
 	wg.Wait()
-	check.Equal(t, 1, x.Read())
+	check.Equal(t, int32(1), calls.Load())
 }
 
-// mutexCounter is a concurrency-safe counter needed for testing that the other
-// "concurrency-safe" code is actually, well, concurrency-safe.
-type mutexCounter struct {
-	mu     *sync.RWMutex
-	number int
+func TestMapCachesError(t *testing.T) {
+	t.Parallel()
+	var calls atomic.Int32
+	onceMap := once.NewMap[string, int]()
+	expectedErr := errors.New("problem initializing")
+
+	var wg sync.WaitGroup
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			val, err := onceMap.Set("k", func() (*int, error) {
+				calls.Add(1)
+				return nil, expectedErr
+			})
+			check.Equal(t, nil, val)
+			check.True(t, errors.Is(err, expectedErr))
+		}()
+	}
+	wg.Wait()
+	check.Equal(t, int32(1), calls.Load())
+
+	val, err := onceMap.Get("k")
+	check.Equal(t, nil, val)
+	check.True(t, errors.Is(err, expectedErr))
 }
 
-func newMutexCounter() *mutexCounter {
-	return &mutexCounter{&sync.RWMutex{}, 0}
-}
+func TestMapPanicDoesNotPoisonKey(t *testing.T) {
+	t.Parallel()
+	onceMap := once.NewMap[string, string]()
 
-func (c *mutexCounter) Add(num int) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.number += num
-}
+	// Sequential: a panicking initializer must not poison the key to (nil, nil).
+	var recovered any
+	func() {
+		defer func() {
+			recovered = recover()
+		}()
+		_, _ = onceMap.Set("seq", func() (*string, error) {
+			panic("boom")
+		})
+	}()
+	check.Equal(t, any("boom"), recovered)
 
-func (c *mutexCounter) Read() int {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.number
+	val, err := onceMap.Get("seq")
+	check.Equal(t, nil, val)
+	check.Equal(t, nil, err)
+
+	val, err = onceMap.Set("seq", func() (*string, error) {
+		v := "ok"
+		return &v, nil
+	})
+	check.Nil(t, err)
+	if check.NotEqual(t, nil, val) {
+		check.Equal(t, "ok", *val)
+	}
+
+	// Concurrent: a waiter blocked on a panicking initializer retries cleanly.
+	started := make(chan struct{})
+	release := make(chan struct{})
+	panickerDone := make(chan any, 1)
+	go func() {
+		defer func() {
+			panickerDone <- recover()
+		}()
+		_, _ = onceMap.Set("conc", func() (*string, error) {
+			close(started)
+			<-release
+			panic("concurrent boom")
+		})
+	}()
+
+	<-started
+	waiterDone := make(chan struct{})
+	var waiterVal *string
+	var waiterErr error
+	go func() {
+		defer close(waiterDone)
+		waiterVal, waiterErr = onceMap.Set("conc", func() (*string, error) {
+			v := "recovered"
+			return &v, nil
+		})
+	}()
+	close(release)
+
+	check.Equal(t, any("concurrent boom"), <-panickerDone)
+	<-waiterDone
+	check.Nil(t, waiterErr)
+	if check.NotEqual(t, nil, waiterVal) {
+		check.Equal(t, "recovered", *waiterVal)
+	}
+
+	val, err = onceMap.Get("conc")
+	check.Nil(t, err)
+	if check.NotEqual(t, nil, val) {
+		check.Equal(t, "recovered", *val)
+	}
 }
