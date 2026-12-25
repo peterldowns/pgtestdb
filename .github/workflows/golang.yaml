@@ -29,18 +29,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: setup-go
-        uses: actions/setup-go@v5
+      - name: setup-mise
+        uses: jdx/mise-action@v5
         with:
-          go-version: 1.22
-          cache: true
-          cache-dependency-path: go.sum
+          version: "2026.11.16"
       - name: install atlas CLI
         run: curl -sSf https://atlasgo.sh | sh
       - name: test all
         run: go test github.com/peterldowns/pgtestdb/...
       - name: test all -race
-        run: go test -race github.com/peterldowns/pgtestdb/...
+        run: mise run //:test-all
   lint:
     # https://github.com/golangci/golangci-lint-action?tab=readme-ov-file#annotations
     permissions:
@@ -50,12 +48,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: setup-go
-        uses: actions/setup-go@v5
+      - name: setup-mise
+        uses: jdx/mise-action@v5
         with:
-          go-version: 1.22
-          cache: true
-          cache-dependency-path: go.sum
+          version: "2026.11.16"
       - name: golangci-lint
         uses: golangci/golangci-lint-action@v5
         with:
@@ -67,7 +63,7 @@ jobs:
           args: --timeout 10m
           skip-cache: true
       - name: release check
-        run: ./scripts/release.sh check
+        run: mise run //:release-check
       - name: go mod tidy
         run: go mod tidy
       - name: check for any changes

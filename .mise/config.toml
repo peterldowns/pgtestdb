@@ -1,0 +1,131 @@
+# https://mise.jdx.dev/tasks/monorepo.html
+monorepo_root = true
+min_version = { soft = "2026.11.16" }
+
+[monorepo]
+config_roots = ["."]
+# Keep each config root's lockfile next to its config. Left unset, mise
+# 2027.6.0 moves them into one mise.lock at the repo root.
+lockfile = false
+
+# https://mise.jdx.dev/configuration/settings.html
+[settings]
+experimental = true
+activate_aggressive = true
+# For security purposes, require a lockfile and only allow installing versions
+# of tools that were released more than 7 days ago.
+# https://mise.jdx.dev/dev-tools/mise-lock.html
+locked = true
+minimum_release_age = "7d"
+
+# To update a version of a tool:
+# - edit this file
+# - run `MISE_LOCKED=0 mise install`
+# - run `MISE_LOCKED=0 mise lock <tool>...`, naming each tool you changed as it
+#   appears under [tools].
+# - run `mise install` to confirm the lockfile is valid
+[tools]
+# Keep `golangci-lint` above `go` so the mise-managed install is resolved
+# even if `go install` creates a different binary in GOBIN.
+golangci-lint = "1.57.1"
+go = "1.22.12"
+
+[env]
+_.path = ['./bin']
+REPO_ROOT = "{{config_root}}"
+
+[tasks.test]
+description = "Run tests"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+if [ $# -eq 0 ]; then
+  set -- ./...
+fi
+go test -race "$@"
+'''
+
+[tasks.test-all]
+description = "Run all tests across all modules"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+go test -race github.com/peterldowns/pgtestdb/... "$@"
+'''
+
+[tasks.test-fresh]
+description = "Recreate testdb and run all tests without cache"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+docker compose up -d --force-recreate testdb
+for i in $(seq 1 30); do
+  if docker compose exec -T testdb pg_isready -U postgres >/dev/null 2>&1; then
+    break
+  fi
+  if [ "$i" -eq 30 ]; then
+    echo "error: testdb did not become ready in time" >&2
+    exit 1
+  fi
+  sleep 0.5
+done
+mise run //:test-all -- -count=1 "$@"
+'''
+
+[tasks.lint]
+description = "Run linter"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+golangci-lint config verify --config .golangci.yaml
+golangci-lint run --fix --config .golangci.yaml "$@"
+'''
+
+[tasks.lint-all]
+description = "Run linter across all modules"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+golangci-lint config verify --config .golangci.yaml
+golangci-lint run --fix --config .golangci.yaml ./ ./migrators/*/
+'''
+
+[tasks.tidy]
+description = "Tidy all Go modules"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+./scripts/release.sh tidy "$@"
+'''
+
+[tasks.release-check]
+description = "Check release readiness"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+./scripts/release.sh check "$@"
+'''
+
+[tasks.release-prepare]
+description = "Prepare a release"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+./scripts/release.sh prepare "$@"
+'''
+
+[tasks.release-publish]
+description = "Publish a release"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+./scripts/release.sh publish "$@"
+'''
+
+[tasks.release-goproxy]
+description = "Warm Go proxy for a release"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+./scripts/release.sh goproxy "$@"
+'''
