@@ -107,11 +107,6 @@ func TestSQLMigratorFromFS(t *testing.T) {
 	check.Equal(t, 0, numBlogPosts)
 }
 
-// DisableCreateTable is broken for MigrationSet instances, see
-// https://github.com/rubenv/sql-migrate/pull/242 Once that PR is merged
-// and a new release is created, I can bump this repository's
-// dependencies and uncomment this test.
-/*
 func TestSQLMigratorWithTableDisabled(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -120,29 +115,47 @@ func TestSQLMigratorWithTableDisabled(t *testing.T) {
 		&migrate.EmbedFileSystemMigrationSource{
 			FileSystem: exampleFS,
 			Root:       "migrations",
-		}, &migrate.MigrationSet{
+		},
+		&migrate.MigrationSet{
 			DisableCreateTable: true,
 			SchemaName:         "public",
 			TableName:          "broken",
 		},
 	)
-	db := pgtestdb.New(t, pgtestdb.Config{
+	cfg := pgtestdb.Config{
 		DriverName: "pgx",
-		Host:     "localhost",
-		User:     "postgres",
-		Password: "password",
-		Port:     "5433",
-		Options:  "sslmode=disable",
-	}, sm)
+		Host:       "localhost",
+		User:       "postgres",
+		Password:   "password",
+		Port:       "5433",
+		Options:    "sslmode=disable",
+	}
+	db := pgtestdb.New(t, cfg, pgtestdb.NoopMigrator{})
 	assert.NotEqual(t, nil, db)
 
-	// This table should not exist, so the query should fail.
-	var lastAppliedMigration string
-	err := db.QueryRowContext(ctx, "select id from public.broken order by applied_at desc limit 1").Scan(&lastAppliedMigration)
+	// With DisableCreateTable enabled, sql-migrate should not create the
+	// migrations table, so Migrate fails when the table does not already exist.
+	err := sm.Migrate(ctx, db, cfg)
 	assert.Error(t, err)
 
+	// Confirm the table was not created.
+	var lastAppliedMigration string
+	err = db.QueryRowContext(ctx, "select id from public.broken order by applied_at desc limit 1").Scan(&lastAppliedMigration)
+	assert.Error(t, err)
+
+	// Once the migrations table is pre-created, Migrate succeeds.
+	_, err = db.ExecContext(ctx, "create table public.broken (id text primary key, applied_at timestamptz)")
+	assert.Nil(t, err)
+
+	err = sm.Migrate(ctx, db, cfg)
+	assert.Nil(t, err)
+
+	err = db.QueryRowContext(ctx, "select id from public.broken order by applied_at desc limit 1").Scan(&lastAppliedMigration)
+	assert.Nil(t, err)
+	check.Equal(t, "0002_cats.sql", lastAppliedMigration)
+
 	var numUsers int
-	err := db.QueryRowContext(ctx, "select count(*) from users").Scan(&numUsers)
+	err = db.QueryRowContext(ctx, "select count(*) from users").Scan(&numUsers)
 	assert.Nil(t, err)
 	check.Equal(t, 0, numUsers)
 
@@ -156,7 +169,6 @@ func TestSQLMigratorWithTableDisabled(t *testing.T) {
 	assert.Nil(t, err)
 	check.Equal(t, 0, numBlogPosts)
 }
-*/
 
 func TestSQLMigratorHash(t *testing.T) {
 	t.Parallel()
