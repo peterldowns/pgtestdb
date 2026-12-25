@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 
 	"github.com/pressly/goose/v3"
@@ -14,9 +15,11 @@ import (
 	"github.com/peterldowns/pgtestdb/migrators/common"
 )
 
-// Goose doesn't provide a constant for the default value.
-// This will be `"goose_db_version"`.
-var DefaultTableName = goose.DefaultTablename //nolint:gochecknoglobals
+var _ pgtestdb.Migrator = (*GooseMigrator)(nil)
+
+// DefaultTableName is the default name for goose's migration table
+// (`"goose_db_version"`).
+const DefaultTableName = goose.DefaultTablename
 
 // Option provides a way to configure the `goose.Provider` used by [GooseMigrator] to
 // run migrations.
@@ -45,8 +48,7 @@ func WithTableName(tableName string) Option {
 
 // WithFS specifies a `fs.FS` from which to read the migration files.
 //
-// Default: The base directory of migrationsDir, `os.DirFS(".")` for a local directory,
-// or `os.DirFS(filepath.Dir(migrationsDir))` for a relative path (e.g., "../../..").
+// Default: `<nil>` (reads from the real filesystem using `os.DirFS`).
 //
 // https://github.com/pressly/goose#embedded-sql-migrations
 func WithFS(dir fs.FS) Option {
@@ -68,28 +70,26 @@ func WithFS(dir fs.FS) Option {
 //   - [WithTableName] is the same as -table
 func New(migrationsDir string, opts ...Option) *GooseMigrator {
 	gm := &GooseMigrator{
-		MigrationsDir: filepath.Clean(migrationsDir),
+		MigrationsDir: migrationsDir,
 		TableName:     DefaultTableName,
-		FS:            os.DirFS("."),
 	}
-
-	if !filepath.IsLocal(gm.MigrationsDir) {
-		gm.FS = os.DirFS(filepath.Dir(gm.MigrationsDir))
-		gm.MigrationsDir = filepath.Base(gm.MigrationsDir)
-	}
-
 	for _, opt := range opts {
 		opt(gm)
 	}
+	if gm.FS != nil {
+		gm.MigrationsDir = path.Clean(gm.MigrationsDir)
+		return gm
+	}
+	gm.MigrationsDir = filepath.Clean(gm.MigrationsDir)
 	return gm
 }
 
 // GooseMigrator is a [pgtestdb.Migrator] that uses goose to perform migrations.
 //
 // Because Hash() requires calculating a unique hash based on the contents of
-// the migrations, database, this implementation only supports reading migration
-// files from disk or an embedded filesystem, and disables the global golang
-// function migration registry.
+// the migrations, this implementation only supports reading migration files
+// from disk or an embedded filesystem, and disables the global golang function
+// migration registry.
 //
 // GooseMigrator does not allow specifying ExcludeNames or ExcludeVersions
 // and will configure goose to run all the migrations ending in `*.sql` within
@@ -110,7 +110,14 @@ func (gm *GooseMigrator) Hash() (string, error) {
 	return hash.String(), nil
 }
 
-// Migrate runs migrate.Up() to migrate the template database.
+func (gm *GooseMigrator) fsys() (fs.FS, error) {
+	if gm.FS == nil {
+		return os.DirFS(gm.MigrationsDir), nil
+	}
+	return fs.Sub(gm.FS, gm.MigrationsDir)
+}
+
+// Migrate runs provider.Up(ctx) to migrate the template database.
 func (gm *GooseMigrator) Migrate(
 	ctx context.Context,
 	db *sql.DB,
@@ -124,7 +131,7 @@ func (gm *GooseMigrator) Migrate(
 		goose.WithStore(store),
 		goose.WithDisableGlobalRegistry(true),
 	}
-	migrationsDir, err := fs.Sub(gm.FS, gm.MigrationsDir)
+	migrationsDir, err := gm.fsys()
 	if err != nil {
 		return err
 	}

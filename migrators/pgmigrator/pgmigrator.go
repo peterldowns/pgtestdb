@@ -12,12 +12,15 @@ import (
 	"github.com/peterldowns/pgtestdb/migrators/common"
 )
 
+var _ pgtestdb.Migrator = (*PGMigrator)(nil)
+
 // Option provides a way to configure the PGMigrator struct and its behavior.
 //
 // pgmigrate documentation: https://github.com/peterldowns/pgmigrate
 //
 // See:
 //   - [WithTableName]
+//   - [WithLogger]
 type Option func(*PGMigrator)
 
 // WithTableName specifies the name of the table in which pgmigrate will store

@@ -10,6 +10,8 @@ import (
 	"github.com/peterldowns/pgtestdb/migrators/common"
 )
 
+var _ pgtestdb.Migrator = (*SQLMigrator)(nil)
+
 // New returns a [SQLMigrator], which is a pgtestdb.Migrator that uses sql-migrate
 // to perform migrations.
 //
@@ -39,10 +41,12 @@ func (sm *SQLMigrator) Hash() (string, error) {
 		return "", err
 	}
 	// Include settings/values in the hash that affect the resulting schema of
-	// the database,
+	// the database.
 	hash := common.NewRecursiveHash(
 		common.Field("TableName", sm.MigrationSet.TableName),
 		common.Field("SchemaName", sm.MigrationSet.SchemaName),
+		common.Field("DisableCreateTable", sm.MigrationSet.DisableCreateTable),
+		common.Field("IgnoreUnknown", sm.MigrationSet.IgnoreUnknown),
 	)
 	// Include the contents of the Up migrations.
 	for _, migration := range migrations {

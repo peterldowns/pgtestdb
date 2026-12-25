@@ -11,7 +11,6 @@ require (
 	github.com/jackc/tern/v2 v2.2.1
 	github.com/peterldowns/pgtestdb v0.1.1
 	github.com/peterldowns/testy v0.0.1
-	golang.org/x/net v0.28.0
 )
 
 require (

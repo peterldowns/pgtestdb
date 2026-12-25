@@ -8,6 +8,8 @@ import (
 	"github.com/peterldowns/pgtestdb/migrators/common"
 )
 
+var _ pgtestdb.Migrator = (*SchemaMigrator)(nil)
+
 // NewSchemaMigrator returns a [SchemaMigrator], which is a pgtestdb.Migrator that
 // uses the `atlas` CLI tool to perform migrations.
 //

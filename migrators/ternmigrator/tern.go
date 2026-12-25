@@ -46,6 +46,7 @@ func WithTableName(tableName string) Option {
 // You can configure the behavior of the TernMigrator by passing Options:
 //   - [WithFS] allows you to use an embedded filesystem.
 //   - [WithTableName] is the name of the table in which tern will store its
+//     migration records.
 func New(migrationsDir string, opts ...Option) *TernMigrator {
 	tm := &TernMigrator{
 		MigrationsDir: migrationsDir,

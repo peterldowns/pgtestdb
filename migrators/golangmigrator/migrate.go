@@ -3,18 +3,21 @@ package golangmigrator
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"io/fs"
 
 	"github.com/golang-migrate/migrate/v4"
 	"github.com/golang-migrate/migrate/v4/source"
 	"github.com/golang-migrate/migrate/v4/source/iofs"
 
-	_ "github.com/golang-migrate/migrate/v4/database/postgres" // pgx driver
-	_ "github.com/golang-migrate/migrate/v4/source/file"       // "file://"" source driver
+	_ "github.com/golang-migrate/migrate/v4/database/postgres" // "postgres" driver (lib/pq)
+	_ "github.com/golang-migrate/migrate/v4/source/file"       // "file://" source driver
 
 	"github.com/peterldowns/pgtestdb"
 	"github.com/peterldowns/pgtestdb/migrators/common"
 )
+
+var _ pgtestdb.Migrator = (*GolangMigrator)(nil)
 
 // Option provides a way to configure the GolangMigrator struct and its behavior.
 //
@@ -38,7 +41,7 @@ func WithFS(dir fs.FS) Option {
 //
 // `migrationsDir` is the path to the directory containing migration files.
 //
-// You can configure the behavior of dbmate by passing Options:
+// You can configure the behavior of golang-migrate by passing Options:
 //   - [WithFS] allows you to use an embedded filesystem.
 func New(migrationsDir string, opts ...Option) *GolangMigrator {
 	gm := &GolangMigrator{
@@ -54,8 +57,8 @@ func New(migrationsDir string, opts ...Option) *GolangMigrator {
 // GolangMigrator is a pgtestdb.Migrator that uses golang-migrate to perform migrations.
 //
 // Because Hash() requires calculating a unique hash based on the contents of
-// the migrations, database, this implementation only supports reading migration
-// files from disk or an embedded filesystem.
+// the migrations, this implementation only supports reading migration files
+// from disk or an embedded filesystem.
 type GolangMigrator struct {
 	// Where the migrations come from
 	MigrationsDir string
@@ -71,7 +74,7 @@ func (gm *GolangMigrator) Migrate(
 	_ context.Context,
 	_ *sql.DB,
 	templateConfig pgtestdb.Config,
-) error {
+) (errOut error) {
 	var err error
 	var m *migrate.Migrate
 	if gm.FS == nil {
@@ -85,6 +88,9 @@ func (gm *GolangMigrator) Migrate(
 	if err != nil {
 		return err
 	}
-	defer m.Close()
+	defer func() {
+		sourceErr, databaseErr := m.Close()
+		errOut = errors.Join(errOut, sourceErr, databaseErr)
+	}()
 	return m.Up()
 }
