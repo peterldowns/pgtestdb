@@ -1,15 +1,14 @@
-// withdb is a simplified way of creating test databases, used to test the
-// internal packages that pgtestdb depends on.
+// Package withdb is a simplified way of creating test databases, used to test
+// the internal packages that pgtestdb depends on.
 package withdb
 
 import (
 	"context"
-	"crypto/rand"
 	"database/sql"
-	"encoding/hex"
+	"errors"
 	"fmt"
 
-	"github.com/peterldowns/pgtestdb/internal/multierr"
+	"github.com/peterldowns/pgtestdb/internal/randid"
 )
 
 // WithDB is a helper for writing postgres-backed tests. It will:
@@ -29,46 +28,38 @@ func WithDB(ctx context.Context, driverName string, cb func(*sql.DB) error) (fin
 	defer func() {
 		if err := db.Close(); err != nil {
 			err = fmt.Errorf("withdb(postgres) failed to close: %w", err)
-			final = multierr.Join(final, err)
+			final = errors.Join(final, err)
 		}
 	}()
 
-	testDBName, err := randomID("test_")
+	testDBName, err := randid.Prefixed("test")
 	if err != nil {
 		return fmt.Errorf("withdb: random name failed: %w", err)
 	}
-	query := fmt.Sprintf("CREATE DATABASE %s", testDBName)
+	query := fmt.Sprintf(`CREATE DATABASE "%s"`, testDBName)
 	if _, err := db.ExecContext(ctx, query); err != nil {
 		return fmt.Errorf("withdb(%s) failed to create: %w", testDBName, err)
 	}
-	testDB, err := sql.Open("pgx", connectionString(testDBName))
+	defer func() {
+		dropCtx := context.WithoutCancel(ctx)
+		query := fmt.Sprintf(`DROP DATABASE IF EXISTS "%s"`, testDBName)
+		if _, err := db.ExecContext(dropCtx, query); err != nil {
+			err = fmt.Errorf("withdb(%s) failed to drop: %w", testDBName, err)
+			final = errors.Join(final, err)
+		}
+	}()
+
+	testDB, err := sql.Open(driverName, connectionString(testDBName))
 	if err != nil {
 		return fmt.Errorf("withdb(%s) failed to open: %w", testDBName, err)
 	}
 	defer func() {
 		if err := testDB.Close(); err != nil {
 			err = fmt.Errorf("withdb(%s) failed to close: %w", testDBName, err)
-			final = multierr.Join(final, err)
-		}
-		query := fmt.Sprintf("DROP DATABASE %s", testDBName)
-		if _, err = db.ExecContext(ctx, query); err != nil {
-			err = fmt.Errorf("withdb(%s) failed to drop: %w", testDBName, err)
-			final = multierr.Join(final, err)
+			final = errors.Join(final, err)
 		}
 	}()
 	return cb(testDB)
-}
-
-// randomID is a helper for coming up with the names of the instance databases.
-// It uses 32 random bits in the name, which means collisions are unlikely.
-func randomID(prefix string) (string, error) {
-	bytes := make([]byte, 4)
-	_, err := rand.Read(bytes)
-	if err != nil {
-		return "", err
-	}
-	suffix := hex.EncodeToString(bytes)
-	return fmt.Sprintf("%s_%s", prefix, suffix), nil
 }
 
 func connectionString(dbname string) string {

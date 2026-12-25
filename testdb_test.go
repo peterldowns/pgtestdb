@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net/url"
+	"strings"
 	"testing"
 
 	pgx "github.com/jackc/pgx/v5"      // "pgx" driver
@@ -13,6 +15,7 @@ import (
 	"github.com/peterldowns/testy/check"
 
 	"github.com/peterldowns/pgtestdb"
+	"github.com/peterldowns/pgtestdb/internal/randid"
 	"github.com/peterldowns/pgtestdb/internal/sessionlock"
 	"github.com/peterldowns/pgtestdb/migrators/common"
 )
@@ -34,7 +37,140 @@ func New(t *testing.T) *sql.DB {
 	return pgtestdb.New(t, dbconf, m)
 }
 
-// Checks to make sure that the testdb is created succesfully and that all
+func TestConfigURL(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		conf pgtestdb.Config
+		want string
+	}{
+		{
+			name: "standard with options",
+			conf: pgtestdb.Config{
+				User:     "postgres",
+				Password: "password",
+				Host:     "localhost",
+				Port:     "5433",
+				Database: "mydb",
+				Options:  "sslmode=disable",
+			},
+			want: "postgres://postgres:password@localhost:5433/mydb?sslmode=disable",
+		},
+		{
+			name: "empty options omits question mark",
+			conf: pgtestdb.Config{
+				User:     "postgres",
+				Password: "password",
+				Host:     "localhost",
+				Port:     "5433",
+				Database: "mydb",
+			},
+			want: "postgres://postgres:password@localhost:5433/mydb",
+		},
+		{
+			name: "empty database and empty options",
+			conf: pgtestdb.Config{
+				User:     "postgres",
+				Password: "password",
+				Host:     "localhost",
+				Port:     "5433",
+			},
+			want: "postgres://postgres:password@localhost:5433/",
+		},
+		{
+			name: "special characters in user password and database",
+			conf: pgtestdb.Config{
+				User:     "user@domain:1",
+				Password: "p@ss/word?a#b%20",
+				Host:     "localhost",
+				Port:     "5433",
+				Database: "my/db?foo#bar baz",
+				Options:  "sslmode=disable",
+			},
+			want: "postgres://user%40domain%3A1:p%40ss%2Fword%3Fa%23b%2520@localhost:5433/my%2Fdb%3Ffoo%23bar%20baz?sslmode=disable",
+		},
+		{
+			name: "empty port omits colon",
+			conf: pgtestdb.Config{
+				User:     "postgres",
+				Password: "password",
+				Host:     "localhost",
+				Database: "mydb",
+			},
+			want: "postgres://postgres:password@localhost/mydb",
+		},
+		{
+			name: "empty password omits colon",
+			conf: pgtestdb.Config{
+				User:     "postgres",
+				Host:     "localhost",
+				Port:     "5433",
+				Database: "mydb",
+			},
+			want: "postgres://postgres@localhost:5433/mydb",
+		},
+		{
+			name: "unix socket via options with port and empty host",
+			conf: pgtestdb.Config{
+				User:     "postgres",
+				Password: "password",
+				Port:     "5432",
+				Database: "postgres",
+				Options:  "host=%2Frun%2Fpostgresql",
+			},
+			want: "postgres://postgres:password@:5432/postgres?host=%2Frun%2Fpostgresql",
+		},
+		{
+			name: "unix socket via options with empty host and empty port",
+			conf: pgtestdb.Config{
+				User:     "postgres",
+				Password: "password",
+				Database: "postgres",
+				Options:  "host=%2Frun%2Fpostgresql",
+			},
+			want: "postgres://postgres:password@/postgres?host=%2Frun%2Fpostgresql",
+		},
+		{
+			name: "ipv6 host with port",
+			conf: pgtestdb.Config{
+				User:     "postgres",
+				Password: "password",
+				Host:     "::1",
+				Port:     "5433",
+				Database: "mydb",
+			},
+			want: "postgres://postgres:password@[::1]:5433/mydb",
+		},
+		{
+			name: "ipv6 host without port",
+			conf: pgtestdb.Config{
+				User:     "postgres",
+				Password: "password",
+				Host:     "::1",
+				Database: "mydb",
+			},
+			want: "postgres://postgres:password@[::1]/mydb",
+		},
+	}
+
+	for _, tc := range tests {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := tc.conf.URL()
+			check.Equal(t, tc.want, got)
+			parsed, err := url.Parse(got)
+			assert.Nil(t, err)
+			check.Equal(t, "postgres", parsed.Scheme)
+			check.Equal(t, tc.conf.Options, parsed.RawQuery)
+			if tc.conf.Database != "" {
+				check.Equal(t, "/"+tc.conf.Database, parsed.Path)
+			}
+		})
+	}
+}
+
+// Checks to make sure that the testdb is created successfully and that all
 // migrations are applied.
 func TestNew(t *testing.T) {
 	t.Parallel()
@@ -51,6 +187,7 @@ func TestNew(t *testing.T) {
 		assert.Nil(t, rows.Scan(&name))
 		names = append(names, name)
 	}
+	assert.Nil(t, rows.Err())
 	check.Equal(t, []string{"daisy", "sunny"}, names)
 }
 
@@ -69,9 +206,7 @@ func TestCustom(t *testing.T) {
 	config := pgtestdb.Custom(t, dbconf, m)
 	check.NotEqual(t, dbconf, *config)
 
-	var conn *pgx.Conn
-	var err error
-	conn, err = pgx.Connect(ctx, config.URL())
+	conn, err := pgx.Connect(ctx, config.URL())
 	assert.Nil(t, err)
 	defer func() {
 		err := conn.Close(ctx)
@@ -81,15 +216,29 @@ func TestCustom(t *testing.T) {
 	var message string
 	err = conn.QueryRow(ctx, "select 'hello world'").Scan(&message)
 	assert.Nil(t, err)
+	check.Equal(t, "hello world", message)
+
+	rows, err := conn.Query(ctx, "SELECT name FROM cats ORDER BY name ASC")
+	assert.Nil(t, err)
+	defer rows.Close()
+
+	var names []string
+	for rows.Next() {
+		var name string
+		assert.Nil(t, rows.Scan(&name))
+		names = append(names, name)
+	}
+	assert.Nil(t, rows.Err())
+	check.Equal(t, []string{"daisy", "sunny"}, names)
 }
 
-// These two tests should show that creating many different testdbs in parallel
-// is quite fast. Each of the tests creates and destroys 10 databases.
-func TestParallel1(t *testing.T) {
+// This test shows that creating many different testdbs in parallel is quite
+// fast. It creates and destroys 20 databases concurrently.
+func TestParallel(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 
-	for i := 0; i < 10; i++ {
+	for i := 0; i < 20; i++ {
 		t.Run(fmt.Sprintf("subtest_%d", i), func(t *testing.T) {
 			t.Parallel()
 			db := New(t)
@@ -98,25 +247,6 @@ func TestParallel1(t *testing.T) {
 			err := db.QueryRowContext(ctx, "SELECT COUNT(*) from cats").Scan(&count)
 			assert.Nil(t, err)
 			assert.Equal(t, 2, count)
-		})
-	}
-}
-
-// These two tests should show that creating many different testdbs in parallel
-// is quite fast. Each of the tests creates and destroys 10 databases.
-func TestParallel2(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-
-	for i := 0; i < 10; i++ {
-		t.Run(fmt.Sprintf("subtest_%d", i), func(t *testing.T) {
-			t.Parallel()
-			db := New(t)
-
-			var count int
-			err := db.QueryRowContext(ctx, "SELECT COUNT(*) from cats").Scan(&count)
-			assert.Nil(t, err)
-			check.Equal(t, 2, count)
 		})
 	}
 }
@@ -151,18 +281,11 @@ func TestDifferentHashesAlwaysResultInDifferentDatabases(t *testing.T) {
 	assert.Nil(t, err)
 	assert.NotEqual(t, yyyh, xxxh)
 
-	// Create two databases. They _should_ have different schemas.
+	// Create two databases. Because their migrator hashes differ, each gets its
+	// own template database with its own schema.
 	xxxdb := pgtestdb.New(t, dbconf, xxxm)
 	yyydb := pgtestdb.New(t, dbconf, yyym)
 
-	// But, the bug is that due to use of t.Once(), they will actually have the
-	// same schema.  One of these two statements will always fail! Due to
-	// ordering in this test, the xxx database gets created first, and the yyy
-	// database will re-use that template (mistakenly!).
-	//
-	// In the case where we're writing a package and have multiple tests in
-	// parallel, the order is dependent on whichever test runs first, which is
-	// really annoying to debug.
 	var countXXX int
 	err = xxxdb.QueryRowContext(ctx, "select count(*) from xxx").Scan(&countXXX)
 	if check.Nil(t, err) {
@@ -175,7 +298,7 @@ func TestDifferentHashesAlwaysResultInDifferentDatabases(t *testing.T) {
 	}
 }
 
-// This test confirms that due to testdb's locking strategy, even a migrator
+// This test confirms that due to pgtestdb's locking strategy, even a migrator
 // that uses advisory locks and runs a migration with "CREATE INDEX CONCURRENTLY"
 // will succeed. pgtestdb will take an advisory lock on the primary database
 // that it is connected to, NOT on the template database. This means that there
@@ -184,11 +307,11 @@ func TestDifferentHashesAlwaysResultInDifferentDatabases(t *testing.T) {
 // lock on that database.
 //
 // Normally, if you have two connections to a database (c1 and c2), and they are
-// contending an advisory lock, attempting to CREATE INDEX CONCCURENTLY will
+// contending an advisory lock, attempting to CREATE INDEX CONCURRENTLY will
 // cause a deadlock error:
 //
-//	C1: SELECT pg_advisory_locK(1111) -- returns OK
-//	C2: SELECT pg_advisory_locK(1111) -- hangs indefinitely, waiting on C1
+//	C1: SELECT pg_advisory_lock(1111) -- returns OK
+//	C2: SELECT pg_advisory_lock(1111) -- hangs indefinitely, waiting on C1
 //	C1: CREATE INDEX CONCURRENTLY ... -- fails with warning about deadlock, waiting on
 //	                                  -- the C2 virtual transaction!
 //
@@ -240,6 +363,8 @@ func TestDefaultRolePreventsCreateExtensionWithSuperuserPrivileges(t *testing.T)
 	_ = pgtestdb.New(tt, config, migrator)
 	tt.DoCleanup()
 	assert.True(t, tt.Failed())
+	assert.Equal(t, 1, len(tt.Errors))
+	check.True(t, strings.Contains(tt.Errors[0], "permission denied to create extension"))
 }
 
 func TestCustomRoleAllowsCreateExtensionWithSuperuserPrivileges(t *testing.T) {
@@ -252,13 +377,6 @@ func TestCustomRoleAllowsCreateExtensionWithSuperuserPrivileges(t *testing.T) {
 		Port:       "5433",
 		Options:    "sslmode=disable",
 		TestRole: &pgtestdb.Role{
-			// Must use a distinct name or it will collide with other tests that
-			// use the default username, but have non-SUPERUSER capabilities.
-			// TODO: figure out some way to detect a difference in capabilities
-			// and fail + warn the user about the collision.
-			// Or, TODO: figure out a way to include a hash of the capabilities
-			// on to the basename if there are custom capabilities? But then
-			// it's a pain and confusing. Blargh.
 			Username:     "pgtestdb-superuser",
 			Password:     pgtestdb.DefaultRolePassword,
 			Capabilities: "SUPERUSER",
@@ -277,6 +395,7 @@ func TestCustomRoleAllowsCreateExtensionWithSuperuserPrivileges(t *testing.T) {
 // pgtestdb.New should be able to connect with either lib/pq or pgx/stdlib.
 func TestWithLibPqAndPgxStdlibDrivers(t *testing.T) {
 	t.Parallel()
+	ctx := context.Background()
 	baseConfig := pgtestdb.Config{
 		User:     "postgres",
 		Password: "password",
@@ -293,14 +412,67 @@ func TestWithLibPqAndPgxStdlibDrivers(t *testing.T) {
 	for i := 0; i < 10; i++ {
 		t.Run(fmt.Sprintf("subtest_pgx_%d", i), func(t *testing.T) {
 			t.Parallel()
-			_ = pgtestdb.New(t, pgxConfig, migrator)
+			db := pgtestdb.New(t, pgxConfig, migrator)
+			check.Equal(t, "*stdlib.Driver", fmt.Sprintf("%T", db.Driver()))
+			assert.Nil(t, db.PingContext(ctx))
+			var count int
+			assert.Nil(t, db.QueryRowContext(ctx, "SELECT COUNT(*) FROM cats").Scan(&count))
+			check.Equal(t, 2, count)
 		})
 	}
 	for i := 0; i < 10; i++ {
 		t.Run(fmt.Sprintf("subtest_pq_%d", i), func(t *testing.T) {
 			t.Parallel()
-			_ = pgtestdb.New(t, pqConfig, migrator)
+			db := pgtestdb.New(t, pqConfig, migrator)
+			check.Equal(t, "*pq.Driver", fmt.Sprintf("%T", db.Driver()))
+			assert.Nil(t, db.PingContext(ctx))
+			var count int
+			assert.Nil(t, db.QueryRowContext(ctx, "SELECT COUNT(*) FROM cats").Scan(&count))
+			check.Equal(t, 2, count)
 		})
+	}
+}
+
+func TestEnsureUserRoleTransitionABA(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	roleID, err := randid.New()
+	assert.Nil(t, err)
+	roleName := "pgtdb_aba_" + roleID
+
+	t.Cleanup(func() {
+		adminConf := pgtestdb.Config{
+			DriverName: "pgx",
+			User:       "postgres",
+			Password:   "password",
+			Host:       "localhost",
+			Port:       "5433",
+			Options:    "sslmode=disable",
+		}
+		adminDB, err := adminConf.Connect()
+		if err != nil {
+			return
+		}
+		defer adminDB.Close()
+		_, _ = adminDB.ExecContext(ctx, fmt.Sprintf(`DROP ROLE IF EXISTS "%s"`, roleName))
+	})
+
+	for _, pass := range []string{"pass-a", "pass-b", "pass-a"} {
+		conf := pgtestdb.Config{
+			DriverName: "pgx",
+			User:       "postgres",
+			Password:   "password",
+			Host:       "localhost",
+			Port:       "5433",
+			Options:    "sslmode=disable",
+			TestRole: &pgtestdb.Role{
+				Username:     roleName,
+				Password:     pass,
+				Capabilities: pgtestdb.DefaultRoleCapabilities,
+			},
+		}
+		db := pgtestdb.New(t, conf, pgtestdb.NoopMigrator{})
+		assert.Nil(t, db.PingContext(ctx))
 	}
 }
 
@@ -330,6 +502,7 @@ func defaultMigrator() pgtestdb.Migrator {
 
 func TestDefaultDroppingBehaviorFailsWithOpenConnections(t *testing.T) {
 	t.Parallel()
+	ctx := context.Background()
 	conf := pgtestdb.Config{
 		DriverName: "pgx",
 		User:       "postgres",
@@ -344,15 +517,24 @@ func TestDefaultDroppingBehaviorFailsWithOpenConnections(t *testing.T) {
 	tt := &MockT{}
 	db := pgtestdb.New(tt, conf, migrator)
 	db.SetMaxOpenConns(1)
-	// Intentionally hold the connection option by beginning a transaction and
+	var dbName string
+	assert.Nil(t, db.QueryRowContext(ctx, "SELECT current_database()").Scan(&dbName))
+	// Intentionally hold the connection open by beginning a transaction and
 	// then never terminating it. Since `ForceTerminateConnections == false`,
 	// pgtestdb will error during its cleanup phase, and will mark the test as
 	// failed.
 	tx, err := db.Begin()
 	assert.Nil(t, err)
-	_ = tx
 	tt.DoCleanup()
 	assert.True(t, tt.Failed())
+	assert.Equal(t, 1, len(tt.Errors))
+	check.True(t, strings.Contains(tt.Errors[0], "could not drop test database"))
+	check.True(t, strings.Contains(tt.Errors[0], "is being accessed by other users"))
+
+	// Clean up the leaked transaction, connection, and instance database.
+	_ = tx.Rollback()
+	_ = db.Close()
+	dropTestDatabase(t, ctx, conf, dbName)
 }
 
 func TestForceTerminateConnectionsWorksCorrectly(t *testing.T) {
@@ -370,7 +552,7 @@ func TestForceTerminateConnectionsWorksCorrectly(t *testing.T) {
 	tt := &MockT{}
 	db := pgtestdb.New(tt, conf, migrator)
 	db.SetMaxOpenConns(1)
-	// Intentionally hold the connection option by beginning a transaction and
+	// Intentionally hold the connection open by beginning a transaction and
 	// then never terminating it. Since `ForceTerminateConnections == true`,
 	// pgtestdb will force-terminate this connection during its cleanup phase
 	// and the test will complete successfully.
@@ -379,6 +561,232 @@ func TestForceTerminateConnectionsWorksCorrectly(t *testing.T) {
 	_ = tx
 	tt.DoCleanup()
 	assert.False(t, tt.Failed())
+}
+
+func TestInstanceCleanupOnPassAndFail(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	conf := pgtestdb.Config{
+		DriverName: "pgx",
+		User:       "postgres",
+		Password:   "password",
+		Host:       "localhost",
+		Port:       "5433",
+		Options:    "sslmode=disable",
+	}
+
+	t.Run("passing test drops instance database", func(t *testing.T) {
+		t.Parallel()
+		tt := &MockT{}
+		cfg := pgtestdb.Custom(tt, conf, pgtestdb.NoopMigrator{})
+		assert.False(t, tt.Failed())
+		assert.True(t, databaseExists(t, ctx, conf, cfg.Database))
+
+		tt.DoCleanup()
+		assert.False(t, tt.Failed())
+		check.False(t, databaseExists(t, ctx, conf, cfg.Database))
+	})
+
+	t.Run("failing test retains instance database", func(t *testing.T) {
+		t.Parallel()
+		tt := &MockT{}
+		cfg := pgtestdb.Custom(tt, conf, pgtestdb.NoopMigrator{})
+		assert.False(t, tt.Failed())
+		assert.True(t, databaseExists(t, ctx, conf, cfg.Database))
+
+		tt.Fatalf("simulated test failure")
+		tt.DoCleanup()
+		check.True(t, databaseExists(t, ctx, conf, cfg.Database))
+
+		// Manually clean up the retained instance database.
+		dropTestDatabase(t, ctx, conf, cfg.Database)
+		check.False(t, databaseExists(t, ctx, conf, cfg.Database))
+	})
+}
+
+func TestEnsureTemplateRecoversBrokenTemplate(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	conf := pgtestdb.Config{
+		DriverName: "pgx",
+		User:       "postgres",
+		Password:   "password",
+		Host:       "localhost",
+		Port:       "5433",
+		Options:    "sslmode=disable",
+	}
+	id, err := randid.New()
+	assert.Nil(t, err)
+
+	migrator := &sqlMigrator{
+		migrations: []string{
+			fmt.Sprintf("CREATE TABLE recovered_%s (id INT PRIMARY KEY)", id),
+		},
+	}
+	mhash, err := migrator.Hash()
+	assert.Nil(t, err)
+	role := pgtestdb.DefaultRole()
+	tplHash := common.NewRecursiveHash(
+		common.Field("Username", role.Username),
+		common.Field("Password", role.Password),
+		common.Field("Capabilities", role.Capabilities),
+		common.Field("MigratorHash", mhash),
+	).String()
+	tplName := "testdb_tpl_" + tplHash
+
+	baseDB, err := conf.Connect()
+	assert.Nil(t, err)
+	defer func() {
+		check.Nil(t, baseDB.Close())
+	}()
+
+	// Pre-create a broken template database with datistemplate = false.
+	_, err = baseDB.ExecContext(ctx, fmt.Sprintf(`CREATE DATABASE "%s"`, tplName))
+	assert.Nil(t, err)
+	t.Cleanup(func() {
+		cleanupDB, err := conf.Connect()
+		if !check.Nil(t, err) {
+			return
+		}
+		defer func() {
+			check.Nil(t, cleanupDB.Close())
+		}()
+		_, err = cleanupDB.ExecContext(ctx, fmt.Sprintf(`ALTER DATABASE "%s" WITH IS_TEMPLATE = false`, tplName))
+		check.Nil(t, err)
+		_, err = cleanupDB.ExecContext(ctx, fmt.Sprintf(`DROP DATABASE IF EXISTS "%s"`, tplName))
+		check.Nil(t, err)
+	})
+
+	// pgtestdb.New should drop the broken template, recreate and migrate it,
+	// mark datistemplate = true, and clone a working instance.
+	db := pgtestdb.New(t, conf, migrator)
+	var isTemplate bool
+	err = baseDB.QueryRowContext(
+		ctx,
+		"SELECT datistemplate FROM pg_database WHERE datname = $1",
+		tplName,
+	).Scan(&isTemplate)
+	assert.Nil(t, err)
+	check.True(t, isTemplate)
+
+	var count int
+	err = db.QueryRowContext(ctx, fmt.Sprintf("SELECT COUNT(*) FROM recovered_%s", id)).Scan(&count)
+	assert.Nil(t, err)
+	check.Equal(t, 0, count)
+}
+
+func TestEnsureUserAtomicFailureRecovery(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	id, err := randid.New()
+	assert.Nil(t, err)
+	username := "pgtdb_atomic_" + id
+
+	baseConf := pgtestdb.Config{
+		DriverName: "pgx",
+		User:       "postgres",
+		Password:   "password",
+		Host:       "localhost",
+		Port:       "5433",
+		Options:    "sslmode=disable",
+	}
+
+	// First attempt with invalid capabilities should fail atomically without
+	// leaving behind a half-created role.
+	badConf := baseConf
+	badConf.TestRole = &pgtestdb.Role{
+		Username:     username,
+		Password:     pgtestdb.DefaultRolePassword,
+		Capabilities: "NOT_A_VALID_CAPABILITY",
+	}
+	tt := &MockT{}
+	_ = pgtestdb.New(tt, badConf, pgtestdb.NoopMigrator{})
+	tt.DoCleanup()
+	assert.True(t, tt.Failed())
+	assert.Equal(t, 1, len(tt.Errors))
+	check.True(t, strings.Contains(tt.Errors[0], "failed to create role"))
+
+	baseDB, err := baseConf.Connect()
+	assert.Nil(t, err)
+	defer func() {
+		check.Nil(t, baseDB.Close())
+	}()
+	var roleExists bool
+	err = baseDB.QueryRowContext(
+		ctx,
+		"SELECT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = $1)",
+		username,
+	).Scan(&roleExists)
+	assert.Nil(t, err)
+	check.False(t, roleExists)
+
+	// Second attempt with valid capabilities should succeed cleanly.
+	goodRole := pgtestdb.Role{
+		Username:     username,
+		Password:     `p'a\ss@/?#`,
+		Capabilities: pgtestdb.DefaultRoleCapabilities,
+	}
+	goodConf := baseConf
+	goodConf.TestRole = &goodRole
+
+	mhash, err := pgtestdb.NoopMigrator{}.Hash()
+	assert.Nil(t, err)
+	tplHash := common.NewRecursiveHash(
+		common.Field("Username", goodRole.Username),
+		common.Field("Password", goodRole.Password),
+		common.Field("Capabilities", goodRole.Capabilities),
+		common.Field("MigratorHash", mhash),
+	).String()
+	tplName := "testdb_tpl_" + tplHash
+
+	// Register template and role cleanup BEFORE pgtestdb.New so LIFO runs
+	// pgtestdb's instance drop first, then drops the template and role.
+	t.Cleanup(func() {
+		cleanupDB, err := baseConf.Connect()
+		if !check.Nil(t, err) {
+			return
+		}
+		defer func() {
+			check.Nil(t, cleanupDB.Close())
+		}()
+		_, err = cleanupDB.ExecContext(ctx, fmt.Sprintf(`ALTER DATABASE "%s" WITH IS_TEMPLATE = false`, tplName))
+		check.Nil(t, err)
+		_, err = cleanupDB.ExecContext(ctx, fmt.Sprintf(`DROP DATABASE IF EXISTS "%s"`, tplName))
+		check.Nil(t, err)
+		_, err = cleanupDB.ExecContext(ctx, fmt.Sprintf(`DROP ROLE IF EXISTS "%s"`, username))
+		check.Nil(t, err)
+	})
+
+	db := pgtestdb.New(t, goodConf, pgtestdb.NoopMigrator{})
+	assert.Nil(t, db.PingContext(ctx))
+}
+
+func databaseExists(t *testing.T, ctx context.Context, conf pgtestdb.Config, dbName string) bool {
+	t.Helper()
+	baseDB, err := conf.Connect()
+	assert.Nil(t, err)
+	defer func() {
+		check.Nil(t, baseDB.Close())
+	}()
+	var exists bool
+	err = baseDB.QueryRowContext(
+		ctx,
+		"SELECT EXISTS (SELECT FROM pg_database WHERE datname = $1)",
+		dbName,
+	).Scan(&exists)
+	assert.Nil(t, err)
+	return exists
+}
+
+func dropTestDatabase(t *testing.T, ctx context.Context, conf pgtestdb.Config, dbName string) {
+	t.Helper()
+	baseDB, err := conf.Connect()
+	assert.Nil(t, err)
+	defer func() {
+		check.Nil(t, baseDB.Close())
+	}()
+	_, err = baseDB.ExecContext(ctx, fmt.Sprintf(`DROP DATABASE IF EXISTS "%s"`, dbName))
+	assert.Nil(t, err)
 }
 
 // sqlMigrator is a test helper that satisfies the pgtestdb.Migrator interface.
@@ -405,19 +813,22 @@ func (s *sqlMigrator) Migrate(ctx context.Context, db *sql.DB, _ pgtestdb.Config
 	})
 }
 
-// MockT implements the `TB“ interface so that we can check to see if a test
+// MockT implements the `TB` interface so that we can check to see if a test
 // "would have failed".
 type MockT struct {
 	failed   bool
+	Errors   []string
+	Logs     []string
 	cleanups []func()
 }
 
-func (t *MockT) Fatalf(string, ...any) {
+func (t *MockT) Fatalf(format string, args ...any) {
 	t.failed = true
+	t.Errors = append(t.Errors, fmt.Sprintf(format, args...))
 }
 
-func (*MockT) Logf(string, ...any) {
-	// no-op
+func (t *MockT) Logf(format string, args ...any) {
+	t.Logs = append(t.Logs, fmt.Sprintf(format, args...))
 }
 
 func (*MockT) Helper() {
@@ -429,8 +840,8 @@ func (t *MockT) Cleanup(f func()) {
 }
 
 func (t *MockT) DoCleanup() {
-	for _, f := range t.cleanups {
-		f()
+	for i := len(t.cleanups) - 1; i >= 0; i-- {
+		t.cleanups[i]()
 	}
 }
 

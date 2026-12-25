@@ -2,12 +2,16 @@ package pgtestdb
 
 import (
 	"context"
-	"crypto/rand"
 	"database/sql"
-	"encoding/hex"
+	"errors"
 	"fmt"
+	"net"
+	"net/url"
+	"strings"
+	"sync"
 
 	"github.com/peterldowns/pgtestdb/internal/once"
+	"github.com/peterldowns/pgtestdb/internal/randid"
 	"github.com/peterldowns/pgtestdb/internal/sessionlock"
 	"github.com/peterldowns/pgtestdb/migrators/common"
 )
@@ -20,7 +24,7 @@ const (
 	// used to create and connect to each test database.
 	DefaultRolePassword = "pgtdbpass"
 	// DefaultRoleCapabilities is the default set of capabilities for the role
-	// that is created and used to create and conect to each test database.
+	// that is created and used to create and connect to each test database.
 	// This is locked down by default, and will not allow the creation of
 	// extensions.
 	DefaultRoleCapabilities = "NOSUPERUSER NOCREATEDB NOCREATEROLE"
@@ -79,13 +83,34 @@ type Role struct {
 // URL returns a postgres connection string in the format
 // "postgres://user:password@host:port/database?options=..."
 func (c Config) URL() string {
-	return fmt.Sprintf(
-		"postgres://%s:%s@%s:%s/%s?%s",
-		c.User, c.Password, c.Host, c.Port, c.Database, c.Options,
-	)
+	u := url.URL{
+		Scheme:   "postgres",
+		RawQuery: c.Options,
+	}
+	if c.Password != "" {
+		u.User = url.UserPassword(c.User, c.Password)
+	} else if c.User != "" {
+		u.User = url.User(c.User)
+	}
+	switch {
+	case c.Port != "":
+		host := strings.TrimSuffix(strings.TrimPrefix(c.Host, "["), "]")
+		u.Host = net.JoinHostPort(host, c.Port)
+	case strings.Contains(c.Host, ":") && !strings.HasPrefix(c.Host, "["):
+		u.Host = "[" + c.Host + "]"
+	default:
+		u.Host = c.Host
+	}
+	if c.Database != "" {
+		u.Path = "/" + c.Database
+		u.RawPath = "/" + url.PathEscape(c.Database)
+	} else {
+		u.Path = "/"
+	}
+	return u.String()
 }
 
-// Connect calls `sql.Open()“ and connects to the database.
+// Connect calls `sql.Open()` and connects to the database.
 func (c Config) Connect() (*sql.DB, error) {
 	db, err := sql.Open(c.DriverName, c.URL())
 	if err != nil {
@@ -94,7 +119,7 @@ func (c Config) Connect() (*sql.DB, error) {
 	return db, nil
 }
 
-// A Migrator is necessary to provision the database that will be used as as template
+// A Migrator is necessary to provision the database that will be used as a template
 // for each test.
 type Migrator interface {
 	// Hash should return a unique identifier derived from the state of the database
@@ -144,170 +169,225 @@ type TB interface {
 // a database for tests, benchmarks, and fuzzes.
 func New(t TB, conf Config, migrator Migrator) *sql.DB {
 	t.Helper()
-	_, db := create(t, conf, migrator)
+	instance := create(t, conf, migrator)
+	if instance == nil {
+		return nil // unreachable
+	}
+	db, err := instance.Connect()
+	if err != nil {
+		t.Fatalf("failed to connect to instance: %v", err)
+		return nil // unreachable
+	}
+	registerCleanup(t, conf, instance, db)
 	return db
 }
 
 // Custom is like [New] but after creating the new database instance, it closes
 // any connections and returns the configuration details of that database so
-// that you can connect to it explicitly, potentially via a different SQL
+// that the caller can connect to it explicitly, potentially via a different SQL
 // interface.
 func Custom(t TB, conf Config, migrator Migrator) *Config {
 	t.Helper()
-	config, db := create(t, conf, migrator)
-	// Close `*sql.DB` connection that was opened during the creation process so
-	// that it the caller can connect to the database in any method of their
-	// choosing without interference from this existing connection.
-	if err := db.Close(); err != nil {
-		t.Fatalf("could not close test database: '%s': %s", config.Database, err)
+	instance := create(t, conf, migrator)
+	if instance == nil {
 		return nil // unreachable
 	}
-	return config
+	registerCleanup(t, conf, instance, nil)
+	return instance
 }
 
-// create contains the implementation of [New] and [Custom], and is responsible
-// for actually creating the instance database to be used by a testcase.
+// create contains the shared instance-creation implementation of [New] and
+// [Custom], and is responsible for actually creating the instance database to
+// be used by a testcase.
 //
 // create will use at most one connection to the underlying database at any
 // given time.
-func create(t TB, conf Config, migrator Migrator) (*Config, *sql.DB) {
+func create(t TB, conf Config, migrator Migrator) *Config {
 	t.Helper()
 	ctx := context.Background()
+	instance, err := createInstanceConfig(ctx, conf, migrator)
+	if err != nil {
+		t.Fatalf("%v", err)
+		return nil // unreachable
+	}
+	t.Logf("testdbconf: %s", instance.URL())
+	return instance
+}
+
+func createInstanceConfig(ctx context.Context, conf Config, migrator Migrator) (instance *Config, finalErr error) {
 	baseDB, err := conf.Connect()
 	if err != nil {
-		t.Fatalf("could not connect to database: %s", err)
-		return nil, nil // unreachable
+		return nil, fmt.Errorf("could not connect to database: %w", err)
 	}
+	defer func() {
+		if err := baseDB.Close(); err != nil {
+			finalErr = errors.Join(finalErr, fmt.Errorf("could not close base database: '%s': %w", conf.Database, err))
+		}
+	}()
 
 	// From this point onward, all functions assume that `conf.TestRole` is not nil.
-	// We default to the
+	// We default to the role returned by [DefaultRole].
 	if conf.TestRole == nil {
 		role := DefaultRole()
 		conf.TestRole = &role
 	}
 	if err := ensureUser(ctx, baseDB, conf); err != nil {
-		t.Fatalf("could not create pgtestdb user: %s", err)
-		return nil, nil // unreachable
+		return nil, fmt.Errorf("could not create pgtestdb user: %w", err)
 	}
 
 	template, err := getOrCreateTemplate(ctx, baseDB, conf, migrator)
 	if err != nil {
-		t.Fatalf("%s", err)
-		return nil, nil // unreachable
+		return nil, err
 	}
 
-	instance, err := createInstance(ctx, baseDB, *template)
+	instance, err = createInstance(ctx, baseDB, conf, *template)
 	if err != nil {
-		t.Fatalf("failed to create instance: %s", err)
-		return nil, nil // unreachable
+		return nil, fmt.Errorf("failed to create instance: %w", err)
 	}
-	t.Logf("testdbconf: %s", instance.URL())
-
-	db, err := instance.Connect()
-	if err != nil {
-		t.Fatalf("failed to connect to instance: %s", err)
-		return nil, nil // unreachable
-	}
-
-	if err := baseDB.Close(); err != nil {
-		t.Fatalf("could not close base database: '%s': %s", conf.Database, err)
-		return nil, nil // unreachable
-	}
-
-	t.Cleanup(func() {
-		// Close the testDB
-		if err := db.Close(); err != nil {
-			t.Fatalf("could not close test database: '%s': %s", instance.Database, err)
-			return // unreachable
-		}
-
-		// If the test failed, leave the instance around for further investigation
-		if t.Failed() {
-			return
-		}
-
-		// Otherwise, reconnect to the basedb and remove the instance from the server
-		baseDB, err := conf.Connect()
-		if err != nil {
-			t.Fatalf("could not connect to database: '%s': %s", conf.Database, err)
-			return
-		}
-
-		if conf.ForceTerminateConnections {
-			termConnections := fmt.Sprintf(`SELECT pg_terminate_backend(pg_stat_activity.pid)
-				FROM pg_stat_activity
-				WHERE pg_stat_activity.datname = '%s'
-				AND pid <> pg_backend_pid();`, instance.Database)
-			if _, err := baseDB.ExecContext(ctx, termConnections); err != nil {
-				t.Fatalf("could not terminate open connections on database '%s': %w",
-					instance.Database, err)
-				return // unreachable
-			}
-		}
-
-		query := fmt.Sprintf(`DROP DATABASE IF EXISTS "%s"`, instance.Database)
-		if _, err := baseDB.ExecContext(ctx, query); err != nil {
-			if !conf.ForceTerminateConnections {
-				t.Logf("pgtestdb failed to clean up the test database because there are still open connections to it.")
-				t.Logf("This usually means that your code is leaking database connections, which is usually bad.")
-				t.Logf("If you would like pgtestdb to force-terminate any open connections at the end of the testcase, set `ForceTerminateConnections = true` on your `pgtestdb.Config`")
-			}
-			t.Fatalf("could not drop test database '%s': %s", instance.Database, err)
-			return // unreachable
-		}
-
-		if err := baseDB.Close(); err != nil {
-			t.Fatalf("could not close base database: '%s': %s", conf.Database, err)
-			return // unreachable
-		}
-	})
-
-	return instance, db
+	return instance, nil
 }
 
-// user is used to guarantee that each testdb user/role is only get-or-created
-// at most once per program. Different calls to pgtestdb can specify different
-// roles, but each will be get-or-created at most one time per program, and will
-// be created only once no matter how many different programs or test suites run
-// at once, thanks to the use of session locks.
-var users once.Map[string, any] = once.NewMap[string, any]() //nolint:gochecknoglobals
+func registerCleanup(t TB, conf Config, instance *Config, db *sql.DB) {
+	t.Cleanup(func() {
+		var closeErr error
+		if db != nil {
+			if err := db.Close(); err != nil {
+				closeErr = fmt.Errorf("could not close test database: '%s': %w", instance.Database, err)
+			}
+		}
+
+		// If the test failed, leave the instance around for further investigation.
+		if t.Failed() {
+			if closeErr != nil {
+				t.Fatalf("%v", closeErr)
+			}
+			return
+		}
+
+		// Otherwise, reconnect to the basedb and remove the instance from the server.
+		dropErr := func() (finalErr error) {
+			ctx := context.Background()
+			baseDB, err := conf.Connect()
+			if err != nil {
+				return fmt.Errorf("could not connect to database: '%s': %w", conf.Database, err)
+			}
+			defer func() {
+				if err := baseDB.Close(); err != nil {
+					finalErr = errors.Join(finalErr, fmt.Errorf("could not close base database: '%s': %w", conf.Database, err))
+				}
+			}()
+
+			if conf.ForceTerminateConnections {
+				const termConnections = `SELECT pg_terminate_backend(pg_stat_activity.pid)
+					FROM pg_stat_activity
+					WHERE pg_stat_activity.datname = $1
+					AND pid <> pg_backend_pid();`
+				if _, err := baseDB.ExecContext(ctx, termConnections, instance.Database); err != nil {
+					return fmt.Errorf("could not terminate open connections on database '%s': %w", instance.Database, err)
+				}
+			}
+
+			query := fmt.Sprintf("DROP DATABASE IF EXISTS %s", quoteIdent(instance.Database))
+			if _, err := baseDB.ExecContext(ctx, query); err != nil {
+				if !conf.ForceTerminateConnections {
+					t.Logf("pgtestdb failed to clean up the test database because there are still open connections to it.")
+					t.Logf("This usually means that your code is leaking database connections, which is usually bad.")
+					t.Logf("If you would like pgtestdb to force-terminate any open connections at the end of the testcase, set `ForceTerminateConnections = true` on your `pgtestdb.Config`")
+				}
+				return fmt.Errorf("could not drop test database '%s': %w", instance.Database, err)
+			}
+			return nil
+		}()
+
+		if err := errors.Join(closeErr, dropErr); err != nil {
+			t.Fatalf("%v", err)
+		}
+	})
+}
+
+type userKey struct {
+	host     string
+	port     string
+	username string
+}
+
+type userRoleState struct {
+	password     string
+	capabilities string
+}
+
+type userEntry struct {
+	mu          sync.Mutex
+	initialized bool
+	state       userRoleState
+}
+
+// users tracks the last-applied role credentials and capabilities per
+// (host, port, username) so repeated calls with identical role settings skip
+// redundant DDL while role transitions (including A -> B -> A) still re-apply
+// ALTER ROLE. Different calls to pgtestdb can specify different roles, and
+// each will be created safely no matter how many different programs or test
+// suites run at once, thanks to the use of session locks.
+var users sync.Map //nolint:gochecknoglobals
 
 func ensureUser(
 	ctx context.Context,
 	baseDB *sql.DB,
 	conf Config,
 ) error {
-	username := conf.TestRole.Username
-	_, err := users.Set(username, func() (*any, error) {
-		return nil, sessionlock.With(ctx, baseDB, username, func(conn *sql.Conn) error {
-			// Get-or-create a role/user dedicated to connecting to these test databases.
-			var roleExists bool
-			query := "SELECT EXISTS (SELECT from pg_catalog.pg_roles WHERE rolname = $1)"
-			if err := conn.QueryRowContext(ctx, query, username).Scan(&roleExists); err != nil {
-				return fmt.Errorf("failed to detect if role %s exists: %w", username, err)
-			}
-			if roleExists {
-				return nil
-			}
-			if !roleExists {
-				query = fmt.Sprintf(`CREATE ROLE "%s"`, username)
-				if _, err := conn.ExecContext(ctx, query); err != nil {
-					return fmt.Errorf("failed to create role %s: %w", username, err)
-				}
-				query = fmt.Sprintf(
-					`ALTER ROLE "%s" WITH LOGIN PASSWORD '%s' %s`,
-					username,
-					conf.TestRole.Password,
-					conf.TestRole.Capabilities,
-				)
-				if _, err := conn.ExecContext(ctx, query); err != nil {
-					return fmt.Errorf("failed to set password and capabilities for '%s': %w", username, err)
-				}
+	role := *conf.TestRole
+	key := userKey{
+		host:     conf.Host,
+		port:     conf.Port,
+		username: role.Username,
+	}
+	desired := userRoleState{
+		password:     role.Password,
+		capabilities: role.Capabilities,
+	}
+	val, _ := users.LoadOrStore(key, &userEntry{})
+	entry := val.(*userEntry)
+	entry.mu.Lock()
+	defer entry.mu.Unlock()
+	if entry.initialized && entry.state == desired {
+		return nil
+	}
+	err := sessionlock.With(ctx, baseDB, "role:"+role.Username, func(conn *sql.Conn) error {
+		// Get-or-create a role/user dedicated to connecting to these test databases.
+		var roleExists bool
+		query := "SELECT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = $1)"
+		if err := conn.QueryRowContext(ctx, query, role.Username).Scan(&roleExists); err != nil {
+			return fmt.Errorf("failed to detect if role %s exists: %w", role.Username, err)
+		}
+		if !roleExists {
+			query = fmt.Sprintf(
+				"CREATE ROLE %s WITH LOGIN PASSWORD %s %s",
+				quoteIdent(role.Username),
+				quoteLiteral(role.Password),
+				role.Capabilities,
+			)
+			if _, err := conn.ExecContext(ctx, query); err != nil {
+				return fmt.Errorf("failed to create role %s: %w", role.Username, err)
 			}
 			return nil
-		})
+		}
+		query = fmt.Sprintf(
+			"ALTER ROLE %s WITH LOGIN PASSWORD %s %s",
+			quoteIdent(role.Username),
+			quoteLiteral(role.Password),
+			role.Capabilities,
+		)
+		if _, err := conn.ExecContext(ctx, query); err != nil {
+			return fmt.Errorf("failed to alter role %s: %w", role.Username, err)
+		}
+		return nil
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	entry.initialized = true
+	entry.state = desired
+	return nil
 }
 
 // templateState keeps the state of a single template, so that each program only
@@ -317,17 +397,23 @@ type templateState struct {
 	hash string
 }
 
-var templates once.Map[string, templateState] = once.NewMap[string, templateState]() //nolint:gochecknoglobals
+type templateKey struct {
+	host string
+	port string
+	hash string
+}
+
+var templates once.Map[templateKey, templateState] = once.NewMap[templateKey, templateState]() //nolint:gochecknoglobals
 
 // getOrCreateTemplate will get-or-create a template, synchronizing at
-// the golang level (with the states map, so that each template is
+// the golang level (with the templates map, so that each template is
 // get-or-created at most once) and at the postgres level (with advisory locks,
 // so that there are no conflicts between multiple programs trying to create the
 // template.)
 //
-// If there was a database error during template creation, the program that
-// attempted the creation will set state.error, so subsequent attempts to access
-// the template from within the same golang program will just return that error.
+// If there was a database error during template creation, the templates map
+// caches that error, so subsequent attempts to access the template from within
+// the same golang program will return that error.
 //
 // This means that:
 // - migrations are only run once per template per golang program / package under test.
@@ -352,17 +438,24 @@ func getOrCreateTemplate(
 		common.Field("MigratorHash", mhash),
 	).String()
 
-	return templates.Set(hash, func() (*templateState, error) {
+	key := templateKey{
+		host: dbconf.Host,
+		port: dbconf.Port,
+		hash: hash,
+	}
+	return templates.Set(key, func() (*templateState, error) {
 		// This function runs once per program, but only synchronizes access
 		// within a single program. When running larger test suites, each
 		// package's tests may run in parallel, which means this does not
 		// perfectly synchronize interaction with the database.
-		state := templateState{}
-		state.hash = hash
-		state.conf = dbconf
-		state.conf.TestRole = dbconf.TestRole
-		state.conf.User = dbconf.TestRole.Username
-		state.conf.Password = dbconf.TestRole.Password
+		roleCopy := *dbconf.TestRole
+		state := templateState{
+			hash: hash,
+			conf: dbconf,
+		}
+		state.conf.TestRole = &roleCopy
+		state.conf.User = roleCopy.Username
+		state.conf.Password = roleCopy.Password
 		state.conf.Database = fmt.Sprintf("testdb_tpl_%s", hash)
 		// sessionlock synchronizes the creation of the template with a
 		// session-scoped advisory lock.
@@ -386,7 +479,7 @@ func ensureTemplate(
 	conn *sql.Conn,
 	migrator Migrator,
 	state templateState,
-) error {
+) (finalErr error) {
 	// If the template database already exists, and is marked as a template,
 	// there is no more work to be done.
 	var templateExists bool
@@ -401,12 +494,16 @@ func ensureTemplate(
 	// If the template database already exists, but it is not marked as a
 	// template, there was a failure at some point during the creation process
 	// so it needs to be deleted.
-	query = fmt.Sprintf(`DROP DATABASE IF EXISTS "%s"`, state.conf.Database)
+	query = fmt.Sprintf("DROP DATABASE IF EXISTS %s", quoteIdent(state.conf.Database))
 	if _, err := conn.ExecContext(ctx, query); err != nil {
 		return fmt.Errorf("failed to drop broken template %s: %w", state.conf.Database, err)
 	}
 
-	query = fmt.Sprintf(`CREATE DATABASE "%s" OWNER "%s"`, state.conf.Database, state.conf.User)
+	query = fmt.Sprintf(
+		"CREATE DATABASE %s OWNER %s",
+		quoteIdent(state.conf.Database),
+		quoteIdent(state.conf.User),
+	)
 	if _, err := conn.ExecContext(ctx, query); err != nil {
 		return fmt.Errorf("failed to create template %s: %w", state.conf.Database, err)
 	}
@@ -416,7 +513,11 @@ func ensureTemplate(
 	if err != nil {
 		return fmt.Errorf("failed to connect to template %s: %w", state.conf.Database, err)
 	}
-	defer template.Close()
+	defer func() {
+		if err := template.Close(); err != nil {
+			finalErr = errors.Join(finalErr, fmt.Errorf("failed to close template %s: %w", state.conf.Database, err))
+		}
+	}()
 
 	// Apply the Migrator logic one time, when creating the template. If this
 	// fails, the template will remain and the developer can connect to it and
@@ -426,10 +527,9 @@ func ensureTemplate(
 		return fmt.Errorf("failed to migrator.Migrate template %s: %w", state.conf.Database, err)
 	}
 
-	// Finalize the creation of the template by marking it as a
-	// template.
-	query = "UPDATE pg_database SET datistemplate = true WHERE datname=$1"
-	if _, err := conn.ExecContext(ctx, query, state.conf.Database); err != nil {
+	// Finalize the creation of the template by marking it as a template.
+	query = fmt.Sprintf("ALTER DATABASE %s WITH IS_TEMPLATE = true", quoteIdent(state.conf.Database))
+	if _, err := conn.ExecContext(ctx, query); err != nil {
 		return fmt.Errorf("failed to confirm template %s: %w", state.conf.Database, err)
 	}
 	return nil
@@ -439,19 +539,30 @@ func ensureTemplate(
 func createInstance(
 	ctx context.Context,
 	baseDB *sql.DB,
+	conf Config,
 	template templateState,
 ) (*Config, error) {
-	testConf := template.conf
+	id, err := randid.New()
+	if err != nil {
+		return nil, fmt.Errorf("failed to generate random instance id: %w", err)
+	}
+	// Start from the caller's Config so per-caller DriverName, Options, and
+	// ForceTerminateConnections are preserved even when reusing a cached template.
+	testConf := conf
+	roleCopy := *conf.TestRole
+	testConf.TestRole = &roleCopy
+	testConf.User = roleCopy.Username
+	testConf.Password = roleCopy.Password
 	testConf.Database = fmt.Sprintf(
 		"testdb_tpl_%s_inst_%s",
 		template.hash,
-		randomID(),
+		id,
 	)
 	query := fmt.Sprintf(
-		`CREATE DATABASE "%s" WITH TEMPLATE "%s" OWNER "%s"`,
-		testConf.Database,
-		template.conf.Database,
-		testConf.User,
+		"CREATE DATABASE %s WITH TEMPLATE %s OWNER %s",
+		quoteIdent(testConf.Database),
+		quoteIdent(template.conf.Database),
+		quoteIdent(testConf.User),
 	)
 	if _, err := baseDB.ExecContext(ctx, query); err != nil {
 		return nil, fmt.Errorf("failed to create instance from template %s: %w", template.conf.Database, err)
@@ -459,23 +570,29 @@ func createInstance(
 	return &testConf, nil
 }
 
-// randomID is a helper for coming up with the names of the instance databases.
-// It uses 32 random bits in the name, which means collisions are unlikely.
-func randomID() string {
-	bytes := make([]byte, 4)
-	_, err := rand.Read(bytes)
-	if err != nil {
-		panic(err)
+// quoteIdent quotes a PostgreSQL identifier by wrapping it in double quotes
+// and doubling any embedded double quotes.
+func quoteIdent(ident string) string {
+	return `"` + strings.ReplaceAll(ident, `"`, `""`) + `"`
+}
+
+// quoteLiteral quotes a PostgreSQL string literal by escaping single quotes
+// (and backslashes using escape string syntax when present).
+func quoteLiteral(literal string) string {
+	if strings.ContainsRune(literal, '\\') {
+		escaped := strings.ReplaceAll(literal, `\`, `\\`)
+		escaped = strings.ReplaceAll(escaped, `'`, `''`)
+		return `E'` + escaped + `'`
 	}
-	return hex.EncodeToString(bytes)
+	return `'` + strings.ReplaceAll(literal, `'`, `''`) + `'`
 }
 
 // NoopMigrator fulfills the Migrator interface but does absolutely nothing.
 // You can use this to get empty databases in your tests, or if you are trying
-// out testdb and aren't sure which migrator to use yet.
+// out pgtestdb and aren't sure which migrator to use yet.
 //
 // For more documentation on migrators, see
-// https://github.com/peterldowns/pgtestdb#testdbmigrator
+// https://github.com/peterldowns/pgtestdb#pgtestdbmigrator
 type NoopMigrator struct{}
 
 func (NoopMigrator) Hash() (string, error) {

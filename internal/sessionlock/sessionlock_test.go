@@ -3,6 +3,7 @@ package sessionlock
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -16,6 +17,15 @@ import (
 
 	"github.com/peterldowns/pgtestdb/internal/withdb"
 )
+
+func TestID(t *testing.T) {
+	t.Parallel()
+	id1 := ID("alpha")
+	id2 := ID("alpha")
+	id3 := ID("beta")
+	check.Equal(t, id1, id2)
+	check.NotEqual(t, id1, id3)
+}
 
 func TestWithSessionLock(t *testing.T) {
 	t.Parallel()
@@ -54,12 +64,13 @@ func TestWithReturnsErrorsFromCallback(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	check.Nil(t, withdb.WithDB(ctx, "pgx", func(db *sql.DB) error {
-		// This error should be the same error returned by conn
+		expectedErr := errors.New("callback boom")
 		err := With(ctx, db, "example", func(conn *sql.Conn) error {
-			_, err := conn.ExecContext(ctx, "select broken query")
-			return err
+			_, queryErr := conn.ExecContext(ctx, "select broken query")
+			check.Error(t, queryErr)
+			return expectedErr
 		})
-		check.NotEqual(t, nil, err)
+		check.True(t, errors.Is(err, expectedErr))
 		return nil
 	}))
 }
@@ -81,6 +92,24 @@ func TestWithReturnsUnlockErrors(t *testing.T) {
 			"sessionlock(example) failed to unlock: sql: connection is already closed",
 			"sessionlock(example) failed to close conn: sql: connection is already closed",
 		}, msgs)
+		return nil
+	}))
+}
+
+func TestWithUnlocksEvenWhenContextCanceled(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	check.Nil(t, withdb.WithDB(ctx, "pgx", func(db *sql.DB) error {
+		cbCtx, cancel := context.WithCancel(ctx)
+		err := With(cbCtx, db, "cancel-unlock-test", func(_ *sql.Conn) error {
+			cancel()
+			return context.Canceled
+		})
+		check.True(t, errors.Is(err, context.Canceled))
+		// Verify the advisory lock was released despite the canceled context.
+		var locked bool
+		check.Nil(t, db.QueryRowContext(ctx, "SELECT pg_try_advisory_lock($1)", ID("cancel-unlock-test")).Scan(&locked))
+		check.True(t, locked)
 		return nil
 	}))
 }
