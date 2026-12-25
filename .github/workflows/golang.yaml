@@ -36,9 +36,7 @@ jobs:
       - name: install atlas CLI
         run: curl -sSf https://atlasgo.sh | sh
       - name: test all
-        run: go test github.com/peterldowns/pgtestdb/...
-      - name: test all -race
-        run: mise run //:test-all
+        run: mise run //:test-all -- -count=1
   lint:
     # https://github.com/golangci/golangci-lint-action?tab=readme-ov-file#annotations
     permissions:
