@@ -52,6 +52,7 @@ Goproxy options:
   --dry-run                   Print URLs that would be warmed without calling curl
   --retries <n>               Number of attempts per module (default: $GOPROXY_RETRIES or 5)
   --delay <seconds>           Seconds to wait between retries (default: $GOPROXY_RETRY_DELAY or 2)
+  --timeout <seconds>         Per-request curl timeout in seconds (default: $GOPROXY_TIMEOUT or 30)
 EOF
 }
 
@@ -450,7 +451,7 @@ insert_changelog_stub() {
 	local today="$3"
 	local tmp
 	tmp="$(mktemp "${file}.XXXXXX")"
-	awk -v ver="$version" -v today="$today" '
+	if ! awk -v ver="$version" -v today="$today" '
 		BEGIN { inserted = 0 }
 		!inserted && index($0, "## [") == 1 {
 			print "## [" ver "] - " today
@@ -468,8 +469,12 @@ insert_changelog_stub() {
 				print "<!-- TODO: fill in release notes for " ver " -->"
 			}
 		}
-	' "$file" > "$tmp"
-	mv "$tmp" "$file"
+	' "$file" > "$tmp"; then
+		rm -f "$tmp"
+		return 1
+	fi
+	cat "$tmp" > "$file"
+	rm -f "$tmp"
 }
 
 cmd_check() {
@@ -698,8 +703,9 @@ cmd_check() {
 
 				if [ "$has_remote" -eq 1 ]; then
 					local remote_tags
-					remote_tags="$(git -C "$REPO_ROOT" ls-remote --tags "$remote" | awk '{ print $2 }')"
-					if [ -n "$remote_tags" ]; then
+					if ! remote_tags="$(git -C "$REPO_ROOT" ls-remote --tags "$remote" 2>/dev/null | awk '{ print $2 }')"; then
+						check_fail "failed to query remote '${remote}' for tags"
+					elif [ -n "$remote_tags" ]; then
 						for tag in "${tags[@]}"; do
 							if printf '%s\n' "$remote_tags" | grep -Fqx "refs/tags/${tag}"; then
 								check_fail "tag '${tag}' already exists on remote '${remote}'"
@@ -752,6 +758,10 @@ cmd_tidy() {
 
 	info "Re-tidying root module..."
 	(cd "$REPO_ROOT" && go mod tidy -go="$go_version" -compat="$go_version")
+	for dir in "${MIGRATOR_DIRS[@]}"; do
+		info "Re-tidying ${dir}..."
+		(cd "${REPO_ROOT}/${dir}" && go mod tidy -go="$go_version" -compat="$go_version")
+	done
 	info "Done tidying root and ${#MIGRATOR_DIRS[@]} migrator modules."
 }
 
@@ -873,7 +883,9 @@ cmd_prepare() {
 
 		if git -C "$REPO_ROOT" remote get-url origin >/dev/null 2>&1; then
 			local remote_tags
-			remote_tags="$(git -C "$REPO_ROOT" ls-remote --tags origin | awk '{ print $2 }')"
+			if ! remote_tags="$(git -C "$REPO_ROOT" ls-remote --tags origin 2>/dev/null | awk '{ print $2 }')"; then
+				die "failed to query remote 'origin' for tags"
+			fi
 			if [ -n "$remote_tags" ]; then
 				for tag in "${tags[@]}"; do
 					if printf '%s\n' "$remote_tags" | grep -Fqx "refs/tags/${tag}"; then
@@ -965,17 +977,33 @@ Next steps:
 EOF
 }
 
+validate_goproxy_config() {
+	local retries="$1"
+	local delay="$2"
+	local timeout="$3"
+	local require_curl="${4:-0}"
+	is_pos_int "$retries" || die "GOPROXY_RETRIES/--retries must be a positive integer (got '${retries}')"
+	is_nonneg_int "$delay" || die "GOPROXY_RETRY_DELAY/--delay must be a non-negative integer (got '${delay}')"
+	is_pos_int "$timeout" || die "GOPROXY_TIMEOUT/--timeout must be a positive integer (got '${timeout}')"
+	if [ "$require_curl" -eq 1 ]; then
+		command -v curl >/dev/null 2>&1 || die "curl command not found in PATH"
+	fi
+}
+
 run_goproxy_warm() {
 	local version="$1"
 	local retries="$2"
 	local delay="$3"
 	local dry_run="${4:-0}"
+	local timeout="${5:-${GOPROXY_TIMEOUT:-30}}"
 	local base_url="${GOPROXY_BASE_URL:-https://proxy.golang.org}"
 	base_url="${base_url%/}"
 
-	if [ "$dry_run" -ne 1 ]; then
-		command -v curl >/dev/null 2>&1 || die "curl command not found in PATH"
+	local require_curl=1
+	if [ "$dry_run" -eq 1 ]; then
+		require_curl=0
 	fi
+	validate_goproxy_config "$retries" "$delay" "$timeout" "$require_curl"
 
 	local root_mod
 	root_mod="$(read_gomod_module "${REPO_ROOT}/go.mod")" || die "failed to read module path from go.mod"
@@ -988,35 +1016,38 @@ run_goproxy_warm() {
 		ordered_mods+=("$mod")
 	done
 
-	local attempt ok url
+	local attempt ok url ext
 	for mod in "${ordered_mods[@]}"; do
-		url="${base_url}/${mod}/@v/${version}.info"
-		if [ "$dry_run" -eq 1 ]; then
-			info "DRY RUN: curl -fsSL ${url}"
-			continue
-		fi
-		attempt=1
-		ok=0
-		while [ "$attempt" -le "$retries" ]; do
-			info "Warming ${base_url}: ${mod}@${version} (attempt ${attempt}/${retries})"
-			if curl -fsSL "$url" >/dev/null; then
-				ok=1
-				break
+		for ext in info mod zip; do
+			url="${base_url}/${mod}/@v/${version}.${ext}"
+			if [ "$dry_run" -eq 1 ]; then
+				info "DRY RUN: curl -fsSL --max-time ${timeout} ${url}"
+				continue
 			fi
-			if [ "$attempt" -lt "$retries" ]; then
-				sleep "$delay"
+			attempt=1
+			ok=0
+			while [ "$attempt" -le "$retries" ]; do
+				info "Warming ${base_url}: ${mod}@${version} (${ext}, attempt ${attempt}/${retries})"
+				if curl -fsSL --max-time "$timeout" "$url" >/dev/null; then
+					ok=1
+					break
+				fi
+				if [ "$attempt" -lt "$retries" ]; then
+					sleep "$delay"
+				fi
+				attempt=$((attempt + 1))
+			done
+			if [ "$ok" -ne 1 ]; then
+				die "failed to warm ${url} after ${retries} attempt(s)"
 			fi
-			attempt=$((attempt + 1))
 		done
-		if [ "$ok" -ne 1 ]; then
-			die "failed to warm ${url} after ${retries} attempt(s)"
-		fi
 	done
 }
 
 cmd_goproxy() {
 	local retries="${GOPROXY_RETRIES:-5}"
 	local delay="${GOPROXY_RETRY_DELAY:-2}"
+	local timeout="${GOPROXY_TIMEOUT:-30}"
 	local dry_run=0
 	local args=()
 
@@ -1036,6 +1067,11 @@ cmd_goproxy() {
 				delay="$2"
 				shift 2
 				;;
+			--timeout)
+				[ "$#" -ge 2 ] || die "--timeout requires a value"
+				timeout="$2"
+				shift 2
+				;;
 			--*)
 				die "unknown option for goproxy: $1"
 				;;
@@ -1046,12 +1082,11 @@ cmd_goproxy() {
 		esac
 	done
 
-	is_pos_int "$retries" || die "--retries must be a positive integer (got '${retries}')"
-	is_nonneg_int "$delay" || die "--delay must be a non-negative integer (got '${delay}')"
+	validate_goproxy_config "$retries" "$delay" "$timeout" 0
 
 	local version
 	version="$(resolve_version_arg ${args[@]+"${args[@]}"})"
-	run_goproxy_warm "$version" "$retries" "$delay" "$dry_run"
+	run_goproxy_warm "$version" "$retries" "$delay" "$dry_run" "$timeout"
 }
 
 cmd_publish() {
@@ -1097,6 +1132,17 @@ cmd_publish() {
 	version="$(resolve_version_arg ${args[@]+"${args[@]}"})"
 	if [ "$version" != "$current_version" ]; then
 		die "requested version '${version}' does not match VERSION ('${current_version}')"
+	fi
+
+	local retries="${GOPROXY_RETRIES:-5}"
+	local delay="${GOPROXY_RETRY_DELAY:-2}"
+	local timeout="${GOPROXY_TIMEOUT:-30}"
+	if [ "$skip_goproxy" -ne 1 ]; then
+		local require_curl=1
+		if [ "$dry_run" -eq 1 ]; then
+			require_curl=0
+		fi
+		validate_goproxy_config "$retries" "$delay" "$timeout" "$require_curl"
 	fi
 
 	# 1. Delegate all preflight checks to check --publish
@@ -1155,9 +1201,7 @@ cmd_publish() {
 		info "Skipping proxy.golang.org warming (--skip-goproxy)."
 		return 0
 	fi
-	local retries="${GOPROXY_RETRIES:-5}"
-	local delay="${GOPROXY_RETRY_DELAY:-2}"
-	run_goproxy_warm "$version" "$retries" "$delay"
+	run_goproxy_warm "$version" "$retries" "$delay" 0 "$timeout"
 	info "Published ${version} (${#tags[@]} tags pushed and warmed)."
 }
 

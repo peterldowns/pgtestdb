@@ -148,6 +148,8 @@ init_git_with_remote() {
 	local dir="$1"
 	local remote_dir="${dir}.bare.git"
 	git init --bare -b main "$remote_dir" >/dev/null 2>&1 || git init --bare "$remote_dir" >/dev/null 2>&1
+	git --git-dir="$remote_dir" config user.email "test@example.com"
+	git --git-dir="$remote_dir" config user.name "Test User"
 	git -C "$dir" init -b main >/dev/null 2>&1 || {
 		git -C "$dir" init >/dev/null 2>&1
 		git -C "$dir" checkout -b main >/dev/null 2>&1
@@ -342,6 +344,10 @@ assert_contains "tidy runs alpha go mod tidy" "$tidy_calls" "PWD=${fx}/migrators
 assert_contains "tidy runs beta go mod tidy" "$tidy_calls" "PWD=${fx}/migrators/beta GOPROXY= GOWORK= ARGS=mod tidy -go=1.21.0 -compat=1.21.0"
 assert_not_contains "tidy skips migrators/common" "$tidy_calls" "migrators/common"
 assert_contains "tidy runs go work sync" "$tidy_calls" "ARGS=work sync"
+tidy_after_sync="$(awk 'seen { print } /ARGS=work sync/ { seen = 1 }' "$tidy_log")"
+assert_contains "tidy re-tidies root after go work sync" "$tidy_after_sync" "PWD=${fx} GOPROXY= GOWORK= ARGS=mod tidy -go=1.21.0 -compat=1.21.0"
+assert_contains "tidy re-tidies alpha after go work sync" "$tidy_after_sync" "PWD=${fx}/migrators/alpha GOPROXY= GOWORK= ARGS=mod tidy -go=1.21.0 -compat=1.21.0"
+assert_contains "tidy re-tidies beta after go work sync" "$tidy_after_sync" "PWD=${fx}/migrators/beta GOPROXY= GOWORK= ARGS=mod tidy -go=1.21.0 -compat=1.21.0"
 if [ ! -e "${fx}/go.work.sum" ]; then
 	pass "tidy removes go.work.sum"
 else
@@ -368,6 +374,7 @@ git -C "$fx" tag migrators/alpha/v0.1.2
 assert_fails "prepare rejects existing migrator tag" "already exists locally" "${fx}/scripts/release.sh" prepare --no-tidy v0.1.2
 git -C "$fx" tag -d migrators/alpha/v0.1.2 >/dev/null
 
+chmod 0644 "${fx}/CHANGELOG.md"
 "${fx}/scripts/release.sh" prepare --no-tidy v0.1.2 >/dev/null
 assert_eq "prepare updates VERSION" "v0.1.2" "$(cat "${fx}/VERSION")"
 readme_after="$(cat "${fx}/README.md")"
@@ -381,6 +388,8 @@ assert_contains "prepare updates single-line require" "$beta_after" "require git
 changelog_after="$(cat "${fx}/CHANGELOG.md")"
 assert_contains "prepare inserts CHANGELOG stub" "$changelog_after" "## [v0.1.2]"
 assert_contains "prepare inserts CHANGELOG TODO marker" "$changelog_after" "<!-- TODO:"
+changelog_perm="$(ls -l "${fx}/CHANGELOG.md" | awk '{ print substr($1, 1, 10) }')"
+assert_eq "prepare preserves CHANGELOG.md permissions (0644)" "-rw-r--r--" "$changelog_perm"
 assert_contains "prepare leaves fixture check passing" "$("${fx}/scripts/release.sh" check)" "OK: v0.1.2"
 assert_fails "check --publish rejects unfilled CHANGELOG TODO" "unfilled '<!-- TODO:'" "${fx}/scripts/release.sh" check --publish
 
@@ -392,33 +401,46 @@ assert_eq "prepare did not partially edit VERSION" "v0.1.1" "$(cat "${fx_bad_pre
 # 7. goproxy ordering and retry
 fx="$(create_fixture goproxy-test)"
 gp_dry_out="$("${fx}/scripts/release.sh" goproxy --dry-run v0.1.1)"
-assert_contains "goproxy --dry-run prints root URL" "$gp_dry_out" "https://proxy.golang.org/github.com/example/pgtestdb/@v/v0.1.1.info"
-assert_contains "goproxy --dry-run prints migrator URL" "$gp_dry_out" "https://proxy.golang.org/github.com/example/pgtestdb/migrators/alpha/@v/v0.1.1.info"
+assert_contains "goproxy --dry-run prints root .info URL with --max-time" "$gp_dry_out" "DRY RUN: curl -fsSL --max-time 30 https://proxy.golang.org/github.com/example/pgtestdb/@v/v0.1.1.info"
+assert_contains "goproxy --dry-run prints root .mod URL with --max-time" "$gp_dry_out" "DRY RUN: curl -fsSL --max-time 30 https://proxy.golang.org/github.com/example/pgtestdb/@v/v0.1.1.mod"
+assert_contains "goproxy --dry-run prints root .zip URL with --max-time" "$gp_dry_out" "DRY RUN: curl -fsSL --max-time 30 https://proxy.golang.org/github.com/example/pgtestdb/@v/v0.1.1.zip"
+assert_contains "goproxy --dry-run prints migrator .info URL" "$gp_dry_out" "https://proxy.golang.org/github.com/example/pgtestdb/migrators/alpha/@v/v0.1.1.info"
+assert_contains "goproxy --dry-run prints migrator .mod URL" "$gp_dry_out" "https://proxy.golang.org/github.com/example/pgtestdb/migrators/alpha/@v/v0.1.1.mod"
+assert_contains "goproxy --dry-run prints migrator .zip URL" "$gp_dry_out" "https://proxy.golang.org/github.com/example/pgtestdb/migrators/alpha/@v/v0.1.1.zip"
 
 gp_log="${TMP_BASE}/goproxy.log"
 make_stub_curl "${TMP_BASE}/bin-gp" "$gp_log" ok
 PATH="${TMP_BASE}/bin-gp:${PATH}" "${fx}/scripts/release.sh" goproxy --retries 2 --delay 0 v0.1.1 >/dev/null
 gp_order="$(awk '{ print $NF }' "$gp_log")"
 expected_gp_order="https://proxy.golang.org/github.com/example/pgtestdb/@v/v0.1.1.info
+https://proxy.golang.org/github.com/example/pgtestdb/@v/v0.1.1.mod
+https://proxy.golang.org/github.com/example/pgtestdb/@v/v0.1.1.zip
 https://proxy.golang.org/github.com/example/pgtestdb/migrators/alpha/@v/v0.1.1.info
-https://proxy.golang.org/github.com/example/pgtestdb/migrators/beta/@v/v0.1.1.info"
-assert_eq "goproxy warms root first then migrators" "$expected_gp_order" "$gp_order"
+https://proxy.golang.org/github.com/example/pgtestdb/migrators/alpha/@v/v0.1.1.mod
+https://proxy.golang.org/github.com/example/pgtestdb/migrators/alpha/@v/v0.1.1.zip
+https://proxy.golang.org/github.com/example/pgtestdb/migrators/beta/@v/v0.1.1.info
+https://proxy.golang.org/github.com/example/pgtestdb/migrators/beta/@v/v0.1.1.mod
+https://proxy.golang.org/github.com/example/pgtestdb/migrators/beta/@v/v0.1.1.zip"
+assert_eq "goproxy warms root first then migrators (.info, .mod, .zip)" "$expected_gp_order" "$gp_order"
+assert_contains "goproxy passes --max-time to curl" "$(cat "$gp_log")" "--max-time 30"
 
 gp_env_log="${TMP_BASE}/goproxy-env.log"
 make_stub_curl "${TMP_BASE}/bin-gp-env" "$gp_env_log" ok
-GOPROXY_BASE_URL="https://example.proxy/" GOPROXY_RETRIES=2 GOPROXY_RETRY_DELAY=0 PATH="${TMP_BASE}/bin-gp-env:${PATH}" "${fx}/scripts/release.sh" goproxy v0.1.1 >/dev/null
+GOPROXY_BASE_URL="https://example.proxy/" GOPROXY_RETRIES=2 GOPROXY_RETRY_DELAY=0 GOPROXY_TIMEOUT=15 PATH="${TMP_BASE}/bin-gp-env:${PATH}" "${fx}/scripts/release.sh" goproxy v0.1.1 >/dev/null
 assert_contains "goproxy respects GOPROXY_BASE_URL" "$(cat "$gp_env_log")" "https://example.proxy/github.com/example/pgtestdb/@v/v0.1.1.info"
+assert_contains "goproxy respects GOPROXY_TIMEOUT" "$(cat "$gp_env_log")" "--max-time 15"
 
 gp_retry_log="${TMP_BASE}/goproxy-retry.log"
 make_stub_curl "${TMP_BASE}/bin-gp-retry" "$gp_retry_log" fail-once
 PATH="${TMP_BASE}/bin-gp-retry:${PATH}" "${fx}/scripts/release.sh" goproxy --retries 2 --delay 0 v0.1.1 >/dev/null
 retry_lines="$(awk 'END { print NR }' "$gp_retry_log")"
-assert_eq "goproxy retries after transient failure" "4" "$retry_lines"
+assert_eq "goproxy retries after transient failure" "10" "$retry_lines"
 
 gp_fail_log="${TMP_BASE}/goproxy-fail.log"
 make_stub_curl "${TMP_BASE}/bin-gp-fail" "$gp_fail_log" always-fail
 assert_fails "goproxy fails after exhausting retries" "after 2 attempt" env PATH="${TMP_BASE}/bin-gp-fail:${PATH}" "${fx}/scripts/release.sh" goproxy --retries 2 --delay 0 v0.1.1
 assert_fails "goproxy rejects invalid retries" "positive integer" "${fx}/scripts/release.sh" goproxy --retries 0
+assert_fails "goproxy rejects invalid timeout" "positive integer" "${fx}/scripts/release.sh" goproxy --timeout 0
 # 8. publish error paths & end-to-end bare-remote push
 fx="$(create_fixture publish-guards)"
 remote_dir="$(init_git_with_remote "$fx")"
@@ -495,6 +517,53 @@ assert_contains "publish dry-run succeeds with unrelated remote tag" "$unrelated
 assert_eq "publish dry-run does not import unrelated remote tags" "" "$(git -C "$fx" tag -l)"
 git --git-dir="$remote_dir" tag -d unrelated-remote-tag >/dev/null
 
+# Regression: check --publish and prepare guard ls-remote --tags failures
+real_git="$(command -v git)"
+fail_tags_bin="${TMP_BASE}/bin-git-fail-tags"
+mkdir -p "$fail_tags_bin"
+cat > "${fail_tags_bin}/git" <<EOF
+#!/usr/bin/env bash
+case " \$* " in
+	*" ls-remote --tags "*) exit 128 ;;
+esac
+exec "${real_git}" "\$@"
+EOF
+chmod +x "${fail_tags_bin}/git"
+if ls_remote_out="$(PATH="${fail_tags_bin}:${PATH}" "${fx}/scripts/release.sh" check --publish 2>&1)"; then
+	fail "check --publish fails when ls-remote --tags fails" "expected non-zero exit"
+else
+	assert_contains "check --publish records ls-remote --tags failure via check_fail" "$ls_remote_out" "FAIL: failed to query remote 'origin' for tags"
+	assert_contains "check --publish completes consistency check summary on ls-remote --tags failure" "$ls_remote_out" "1 consistency check(s) failed"
+fi
+assert_fails "prepare reports ls-remote --tags failure cleanly" "failed to query remote 'origin' for tags" env PATH="${fail_tags_bin}:${PATH}" "${fx}/scripts/release.sh" prepare --no-tidy v0.1.2
+assert_eq "prepare did not mutate VERSION on ls-remote --tags failure" "v0.1.1" "$(cat "${fx}/VERSION")"
+
+# Regression: publish validates GOPROXY env vars and curl availability BEFORE creating any tags
+assert_fails "publish rejects invalid GOPROXY_RETRIES before tagging" "positive integer" env GOPROXY_RETRIES=0 "${fx}/scripts/release.sh" publish
+assert_eq "publish with invalid GOPROXY_RETRIES creates no local tags" "" "$(git -C "$fx" tag -l)"
+assert_eq "publish with invalid GOPROXY_RETRIES creates no remote tags" "" "$(git --git-dir="$remote_dir" tag -l)"
+
+assert_fails "publish rejects invalid GOPROXY_RETRY_DELAY before tagging" "non-negative integer" env GOPROXY_RETRY_DELAY=nope "${fx}/scripts/release.sh" publish
+assert_eq "publish with invalid GOPROXY_RETRY_DELAY creates no local tags" "" "$(git -C "$fx" tag -l)"
+assert_eq "publish with invalid GOPROXY_RETRY_DELAY creates no remote tags" "" "$(git --git-dir="$remote_dir" tag -l)"
+
+assert_fails "publish rejects invalid GOPROXY_TIMEOUT before tagging" "positive integer" env GOPROXY_TIMEOUT=0 "${fx}/scripts/release.sh" publish
+assert_eq "publish with invalid GOPROXY_TIMEOUT creates no local tags" "" "$(git -C "$fx" tag -l)"
+
+no_curl_bin="${TMP_BASE}/bin-nocurl"
+mkdir -p "$no_curl_bin"
+for tool in bash git awk grep sort dirname cat rm mktemp date sleep; do
+	tool_path="$(command -v "$tool" || true)"
+	if [ -n "$tool_path" ]; then
+		ln -s "$tool_path" "${no_curl_bin}/${tool}"
+	fi
+done
+assert_fails "publish rejects missing curl before tagging" "curl command not found" env PATH="$no_curl_bin" "${fx}/scripts/release.sh" publish
+assert_eq "publish with missing curl creates no local tags" "" "$(git -C "$fx" tag -l)"
+assert_eq "publish with missing curl creates no remote tags" "" "$(git --git-dir="$remote_dir" tag -l)"
+dry_nocurl_out="$(PATH="$no_curl_bin" "${fx}/scripts/release.sh" publish --dry-run)"
+assert_contains "publish --dry-run does not require curl" "$dry_nocurl_out" "DRY RUN: would create annotated tags"
+
 # End-to-end publish to bare remote with stubbed curl
 pub_log="${TMP_BASE}/publish-curl.log"
 make_stub_curl "${TMP_BASE}/bin-pub" "$pub_log" ok
@@ -508,9 +577,16 @@ done
 
 pub_gp_order="$(awk '{ print $NF }' "$pub_log")"
 expected_pub_gp_order="https://proxy.golang.org/github.com/example/pgtestdb/@v/v0.1.1.info
+https://proxy.golang.org/github.com/example/pgtestdb/@v/v0.1.1.mod
+https://proxy.golang.org/github.com/example/pgtestdb/@v/v0.1.1.zip
 https://proxy.golang.org/github.com/example/pgtestdb/migrators/alpha/@v/v0.1.1.info
-https://proxy.golang.org/github.com/example/pgtestdb/migrators/beta/@v/v0.1.1.info"
+https://proxy.golang.org/github.com/example/pgtestdb/migrators/alpha/@v/v0.1.1.mod
+https://proxy.golang.org/github.com/example/pgtestdb/migrators/alpha/@v/v0.1.1.zip
+https://proxy.golang.org/github.com/example/pgtestdb/migrators/beta/@v/v0.1.1.info
+https://proxy.golang.org/github.com/example/pgtestdb/migrators/beta/@v/v0.1.1.mod
+https://proxy.golang.org/github.com/example/pgtestdb/migrators/beta/@v/v0.1.1.zip"
 assert_eq "publish warms proxy.golang.org root first then migrators" "$expected_pub_gp_order" "$pub_gp_order"
+assert_contains "publish passes --max-time to curl" "$(cat "$pub_log")" "--max-time 30"
 
 # Publish with --skip-goproxy
 fx_skip="$(create_fixture publish-skip)"

@@ -78,7 +78,7 @@ run = '''
 #!/usr/bin/env bash
 set -euo pipefail
 golangci-lint config verify --config .golangci.yaml
-golangci-lint run --fix --config .golangci.yaml "$@"
+golangci-lint run --config .golangci.yaml "$@"
 '''
 
 [tasks.lint-all]
@@ -86,8 +86,27 @@ description = "Run linter across all modules"
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
-golangci-lint config verify --config .golangci.yaml
-golangci-lint run --fix --config .golangci.yaml ./ ./migrators/*/
+golangci-lint config verify --config "$REPO_ROOT/.golangci.yaml"
+(cd "$REPO_ROOT" && golangci-lint run --config "$REPO_ROOT/.golangci.yaml" ./... "$@")
+for gomod in "$REPO_ROOT"/migrators/*/go.mod; do
+  dir="$(dirname "$gomod")"
+  echo "linting ${dir#"$REPO_ROOT"/}"
+  (cd "$dir" && golangci-lint run --config "$REPO_ROOT/.golangci.yaml" ./... "$@")
+done
+'''
+
+[tasks.lint-fix]
+description = "Run linter with autofix"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+golangci-lint config verify --config "$REPO_ROOT/.golangci.yaml"
+(cd "$REPO_ROOT" && golangci-lint run --fix --config "$REPO_ROOT/.golangci.yaml" ./... "$@")
+for gomod in "$REPO_ROOT"/migrators/*/go.mod; do
+  dir="$(dirname "$gomod")"
+  echo "linting ${dir#"$REPO_ROOT"/}"
+  (cd "$dir" && golangci-lint run --fix --config "$REPO_ROOT/.golangci.yaml" ./... "$@")
+done
 '''
 
 [tasks.tidy]
@@ -104,6 +123,14 @@ run = '''
 #!/usr/bin/env bash
 set -euo pipefail
 ./scripts/release.sh check "$@"
+'''
+
+[tasks.release-test]
+description = "Run release script tests"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+./scripts/release_test.sh "$@"
 '''
 
 [tasks.release-prepare]
