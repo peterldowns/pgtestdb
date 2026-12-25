@@ -5,19 +5,19 @@ common contains helpers for use in different implementations of the `Migrator` i
 ## Hashing
 
 ```go
-// HashFiles will return as unique hash based on the contents of the specified
+// HashFiles will return a unique hash based on the contents of the specified
 // files. If `base` is nil, it will read the paths from the real file system.
 //
 // Examples:
 //
 //   HashFiles(nil, "0001_initial.sql")
 //   HashFiles(nil, "0001_initial.sql", "0002_users.up.sql")
-//   HashDirs(embeddedFS, "migrations/0001_initial.sql")
+//   HashFiles(embeddedFS, "migrations/0001_initial.sql")
 func HashFiles(base fs.FS, paths ...string) (string, error)
 ```
 
 ```go
-// HashDirs will return as unique hash based on the contents of all files that
+// HashDirs will return a unique hash based on the contents of all files that
 // match a given pattern, from any of the given directories. If `base` is nil,
 // it will read the directories and files from the real file system.
 //
@@ -46,13 +46,13 @@ func HashFile(pathToFile string) (string, error)
 //
 // Examples:
 //
-//  hash, _ := NewRecursiveHash()
-//  _ = hash.AddField(Field("CreateMigrationsTable", settings.CreateMigrationsTable))
-//  _ = hash.AddField(Field("MigrationsTableName", settings.MigrationsTableName))
-//  _ = hash.Add([]byte("hello"))
-//  _ = hash.Add([]byte("world"))
-//  out, _ := hash.String()
-func NewRecursiveHash(fields ...HashField) (RecursiveHash, error)
+//  hash := NewRecursiveHash()
+//  hash.AddField("CreateMigrationsTable", settings.CreateMigrationsTable)
+//  hash.AddField("MigrationsTableName", settings.MigrationsTableName)
+//  hash.Add([]byte("hello"))
+//  hash.Add([]byte("world"))
+//  out := hash.String()
+func NewRecursiveHash(fields ...HashField) RecursiveHash
 ```
 
 ## Shelling out
@@ -61,7 +61,7 @@ func NewRecursiveHash(fields ...HashField) (RecursiveHash, error)
 //
 // Examples:
 //
-//   Execute(ctx, nil, "echo", "hello", "world"
-//   Execute(ctx, nil, "bash", "-c", "echo 'hello world'"
+//   Execute(ctx, nil, "echo", "hello", "world")
+//   Execute(ctx, nil, "bash", "-c", "echo 'hello world'")
 func Execute(ctx context.Context, stdin io.Reader, program string, args ...string) (string, error)
 ```

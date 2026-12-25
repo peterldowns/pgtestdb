@@ -1,7 +1,7 @@
 # 🧪 pgtestdb
 
 ![Latest Version](https://badgers.space/badge/latest%20version/v0.1.1/blueviolet?corner_radius=m)
-![Golang](https://badgers.space/badge/golang/1.21+/blue?corner_radius=m)
+![Golang](https://badgers.space/badge/golang/1.26+/blue?corner_radius=m)
 
 pgtestdb is a golang library that helps you write efficient database-backed tests.
 It uses [template
@@ -182,7 +182,7 @@ There are some projects, like
 [ory/dockertest](https://github.com/ory/dockertest/blob/v3/examples/PostgreSQL.md)
 or
 [fergusstrange/embedded-postgres](https://github.com/fergusstrange/embedded-postgres),
-that allow you to write a `TestMain(m *test.M)` method and spin up a postgres
+that allow you to write a `TestMain(m *testing.M)` method and spin up a postgres
 server from your golang code. I **strongly recommend you do not use these
 libraries**, they were generally written with a different testing model in
 mind. Two major drawbacks:
@@ -205,9 +205,8 @@ Postgres server inside of a docker container. For more performance tuning
 options, see the FAQ below.
 
 ```yaml
-version: "3.6"
 services:
-  pgtestdb:
+  testdb:
     image: postgres:15
     environment:
       POSTGRES_PASSWORD: password
@@ -300,10 +299,10 @@ func TestWithLibPqDriver(t *testing.T) {
 ### `pgtestdb.New`
 
 ```go
-func New(t testing.TB, conf Config, migrator Migrator) *sql.DB
+func New(t pgtestdb.TB, conf Config, migrator Migrator) *sql.DB
 ```
 
-`New` creates and connects to a new test database, and ensures that all migrations are run. If any part of this fails, the test is marked as a failure using `t.Fail()`
+`New` creates and connects to a new test database, and ensures that all migrations are run. If any part of this fails, the test is marked as a failure using `t.Fatalf()`
 
 [`testing.TB`](https://pkg.go.dev/testing#TB) is the common testing interface implemented by `*testing.T`, `*testing.B`, and `*testing.F`, so you can use pgtestdb to get a database for tests, benchmarks, and fuzzes.
 
@@ -340,7 +339,7 @@ instance that was used by the test.
 ### `pgtestdb.Custom` 
 
 ```go
-func Custom(t testing.TB, conf Config, migrator Migrator) *Config
+func Custom(t pgtestdb.TB, conf Config, migrator Migrator) *Config
 ```
 
 `Custom` is like `New` but after creating the new database instance, it closes
@@ -383,7 +382,7 @@ type Config struct {
 // "postgres://user:password@host:port/database?options=..."
 func (c Config) URL() string
 
-// Connect calls `sql.Open()“ and connects to the database.
+// Connect calls `sql.Open()` and connects to the database.
 func (c Config) Connect() (*sql.DB, error)
 ```
 
@@ -405,7 +404,7 @@ const (
     // used to create and connect to each test database.
     DefaultRolePassword = "pgtdbpass"
     // DefaultRoleCapabilities is the default set of capabilities for the role
-    // that is created and used to create and conect to each test database.
+    // that is created and used to create and connect to each test database.
     // This is locked down by default, and will not allow the creation of
     // extensions.
     DefaultRoleCapabilities = "NOSUPERUSER NOCREATEDB NOCREATEROLE"
@@ -438,7 +437,7 @@ type Role struct {
 Because this role is used to connect to each template and each test database
 and run the migrations, its capabilities should match those of your production
 application. For instance, if in production your application connects as a
-superuser, you will want to pass a custom `Role` whthat includes the
+superuser, you will want to pass a custom `Role` that includes the
 `SUPERUSER` capability so that your migrations will run the same in both environments.
 
 This is a common case for many applications that install or activate extensions
@@ -463,7 +462,7 @@ You can also write your own, and/or embed the existing migrators into your own
 to run custom logic before/after running migrations.
 
 ```go
-// A Migrator is necessary to provision the database that will be used as as template
+// A Migrator is necessary to provision the database that will be used as a template
 // for each test.
 type Migrator interface {
     // Hash should return a unique identifier derived from the state of the database
@@ -503,7 +502,7 @@ type NoopMigrator struct{}
 
 If you'd like to run custom code before or after running migrations, I recommend
 writing a custom `Migrator` that embeds an existing `Migrator`. For details, see
-[this example](#TODO).
+[the migrators directory](migrators/).
 
 # FAQ
 
@@ -577,7 +576,7 @@ or
 
 ```
 --- FAIL: TestNew (0.07s)
-    testdb_test.go:42: failed to migrator.Prepare template testdb_tpl_ed8ae75db1176559951eadb85d6be0db: sessionlock(test-sql-migrator) failed to open conn: failed to connect to `host=localhost user=pgtdbuser database=testdb_tpl_ed8ae75db1176559951eadb85d6be0db`: server error (FATAL: remaining connection slots are reserved for non-replication superuser connections (SQLSTATE 53300))
+    testdb_test.go:42: failed to migrator.Migrate template testdb_tpl_ed8ae75db1176559951eadb85d6be0db: sessionlock(test-sql-migrator) failed to open conn: failed to connect to `host=localhost user=pgtdbuser database=testdb_tpl_ed8ae75db1176559951eadb85d6be0db`: server error (FATAL: remaining connection slots are reserved for non-replication superuser connections (SQLSTATE 53300))
 ```
 
 The fundamental way to fix this error is to make sure that you do not attempt
@@ -585,8 +584,8 @@ more simultaneous connections to the server than it is ready to accept. Here are
 the best ways to do that, from easiest to most complicated:
 
 * Just don't run so many tests at once. If you're developing locally, and have a fast CI, you may not need to run the full test suite at once.
-* Set a higher value for your server's [`max_connections` parameter](https://www.postgresql.org/docs/current/runtime-config-connection.html), which defaults to 100. If you look at the [`docker-compose.yaml`](./docker-compose.yml) in this repo you'll see we set it to 1000. Assuming you're using a dockerized and tmpfs-backed test server on a beefy machine, you should be able to safely crank this really high.
-* Run fewer tests at the same time. You'll want to read the [go docs for the `-parallel` test flag and the `-p` build flag](https://pkg.go.dev/cmd/go) very carefully. You can also find these docs by running `go help build` and `go help tesflags`. Basically, `-p N` means go will run tests for up to `N` packages at the same time, and `-parallel Y` means it will run up to `Y` tests in parallel within each package. Both `N` and `Y` default to `GOMAXPROCS`, which is the number of logical CPUs in your machine. So by default, `go test ./...` can run up to `GOMAXPROCS * GOMAXPROCS` tests at the same time. You can try tuning `parallel Y` and `-p N` to set a hard limit of `N * Y` simultaneous tests, but that doesn't mean that you're using at most `N * Y` database connections --- depending on your test and application logic, you may actually use multiple connections at the same time. Sorry, it's confusing.
+* Set a higher value for your server's [`max_connections` parameter](https://www.postgresql.org/docs/current/runtime-config-connection.html), which defaults to 100. If you look at the [`docker-compose.yml`](./docker-compose.yml) in this repo you'll see we set it to 1000. Assuming you're using a dockerized and tmpfs-backed test server on a beefy machine, you should be able to safely crank this really high.
+* Run fewer tests at the same time. You'll want to read the [go docs for the `-parallel` test flag and the `-p` build flag](https://pkg.go.dev/cmd/go) very carefully. You can also find these docs by running `go help build` and `go help testflags`. Basically, `-p N` means go will run tests for up to `N` packages at the same time, and `-parallel Y` means it will run up to `Y` tests in parallel within each package. Both `N` and `Y` default to `GOMAXPROCS`, which is the number of logical CPUs in your machine. So by default, `go test ./...` can run up to `GOMAXPROCS * GOMAXPROCS` tests at the same time. You can try tuning `-parallel Y` and `-p N` to set a hard limit of `N * Y` simultaneous tests, but that doesn't mean that you're using at most `N * Y` database connections --- depending on your test and application logic, you may actually use multiple connections at the same time. Sorry, it's confusing.
 * Consider putting a connection pooler in front of your test database. This is maybe easiest to do in CI but it's possible locally with a containerized instance of pgbouncer, for example. Your tests will still contend for your database's resources, but it may turn "tests failing" into "tests getting slower".
 
 It's worth noting that when you call `pgtestdb.New()` or `pgtestdb.Custom()`, the library will only use one active connection at any point in time. So if you have 100 tests running in parallel, pgtestdb will at most consume 100 simultaneous connections. Your own code in your tests may run multiple queries in parallel and consume more connections at once, though.
@@ -612,7 +611,7 @@ import (
 
 func TestCustom(t *testing.T) {
     ctx := context.Background()
-        dbconf := pgtestdb.Config{
+    dbconf := pgtestdb.Config{
         DriverName: "pgx",
         User:       "postgres",
         Password:   "password",
@@ -620,7 +619,7 @@ func TestCustom(t *testing.T) {
         Port:       "5433",
         Options:    "sslmode=disable",
     }
-    m := defaultMigrator()
+    m := pgtestdb.NoopMigrator{}
     config := pgtestdb.Custom(t, dbconf, m)
     check.NotEqual(t, dbconf, *config)
 
@@ -636,6 +635,7 @@ func TestCustom(t *testing.T) {
     var message string
     err = conn.QueryRow(ctx, "select 'hello world'").Scan(&message)
     assert.Nil(t, err)
+    assert.Equal(t, "hello world", message)
 }
 ```
 
